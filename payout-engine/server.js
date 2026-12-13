@@ -9,12 +9,22 @@
  */
 const http = require('http');
 const crypto = require('crypto');
+const { validateConfig } = require('./lib/config');
+const auth = require('./lib/auth');
 
 const CONTROL_PLANE_URL = process.env.CONTROL_PLANE_URL || 'http://127.0.0.1:8080';
 const PORT = process.env.PORT || 8081;
 const INTERNAL_SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY || 'DEMO-ONLY-INSECURE-INTERNAL-KEY-CHANGE-ME';
 const AUTH_SECRET = process.env.AUTH_SECRET || 'DEMO-ONLY-INSECURE-SECRET-CHANGE-ME';
 const ADMIN_API_KEY = process.env.ADMIN_API_KEY || '';
+
+const configProblems = validateConfig(process.env);
+if (configProblems.length) {
+  console.error(`FATAL: refusing to start with APP_ENV=${JSON.stringify(process.env.APP_ENV || 'production')}:`);
+  for (const p of configProblems) console.error(`  - ${p}`);
+  console.error('Set real random values (e.g. `openssl rand -hex 32`), or set APP_ENV=dev for local demo use only.');
+  process.exit(1);
+}
 
 if (!process.env.INTERNAL_SERVICE_KEY || !process.env.AUTH_SECRET) {
   console.log('WARNING: INTERNAL_SERVICE_KEY and/or AUTH_SECRET not set — using hardcoded demo defaults that MUST match the control-plane\'s own (also-demo) defaults. Set both before deploying beyond localhost.');
@@ -69,23 +79,7 @@ function controlPlaneGet(path) {
 // know who's asking, matching normal microservice practice.
 // ---------------------------------------------------------------------
 function verifyUserToken(token) {
-  const parts = (token || '').split('.');
-  if (parts.length !== 3) return null;
-  const [header, payload, sig] = parts;
-  const expectedSigB64 = crypto.createHmac('sha256', AUTH_SECRET).update(`${header}.${payload}`).digest('base64url');
-  if (!timingSafeEqualStr(expectedSigB64, sig)) return null;
-  let claims;
-  try { claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')); }
-  catch (e) { return null; }
-  if (!claims.exp || Date.now() / 1000 > claims.exp) return null;
-  return claims.user_id;
-}
-
-function timingSafeEqualStr(a, b) {
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  return auth.verifyUserToken(token, AUTH_SECRET);
 }
 
 // ---------------------------------------------------------------------
@@ -205,6 +199,10 @@ function sendJSON(res, status, body) {
 
 async function handleRequest(req, res) {
   const url = new URL(req.url, `http://localhost:${PORT}`);
+
+  if (req.method === 'GET' && url.pathname === '/healthz') {
+    return sendJSON(res, 200, { status: 'ok' });
+  }
 
   if (req.method === 'POST' && url.pathname === '/v1/payouts') {
     const authHeader = req.headers['authorization'] || '';

@@ -18,10 +18,27 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync/atomic"
+	"time"
 )
 
-var controlPlaneURL = flag.String("control-plane", "http://127.0.0.1:8080", "control plane base URL")
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+// Configuration: environment variables (as listed in .env.example), each
+// overridable by a flag for ad hoc local runs.
+var (
+	controlPlaneURL = flag.String("control-plane", envOr("CONTROL_PLANE_URL", "http://127.0.0.1:8080"), "control plane base URL (env CONTROL_PLANE_URL)")
+	listenAddr      = flag.String("listen", envOr("GATEWAY_LISTEN_ADDR", ":9443"), "TLS relay listen address (env GATEWAY_LISTEN_ADDR)")
+	healthAddr      = flag.String("health-listen", envOr("GATEWAY_HEALTH_ADDR", ":9090"), "plain-HTTP health endpoint address, empty to disable (env GATEWAY_HEALTH_ADDR)")
+	certFile        = flag.String("cert", envOr("TLS_CERT_FILE", "gateway-cert.pem"), "TLS certificate (env TLS_CERT_FILE)")
+	keyFile         = flag.String("key", envOr("TLS_KEY_FILE", "gateway-key.pem"), "TLS private key (env TLS_KEY_FILE)")
+)
 
 // Shared secret authenticating the gateway to the control plane as a
 // trusted internal service — must match INTERNAL_SERVICE_KEY on the
@@ -30,10 +47,27 @@ var controlPlaneURL = flag.String("control-plane", "http://127.0.0.1:8080", "con
 // gateway already follows for an unvalidated session.
 var internalServiceKey = os.Getenv("INTERNAL_SERVICE_KEY")
 
-func init() {
-	if internalServiceKey == "" {
-		internalServiceKey = "DEMO-ONLY-INSECURE-INTERNAL-KEY-CHANGE-ME"
-		log.Println("WARNING: INTERNAL_SERVICE_KEY not set — using the control-plane's own hardcoded demo default. Set this before deploying beyond localhost.")
+const minSecretLen = 32
+
+// checkConfig mirrors the control plane's startup guard: outside
+// APP_ENV=dev (default "production") the gateway refuses to start with a
+// missing, demo or short INTERNAL_SERVICE_KEY. In dev it keeps the old
+// demo fallback and warning.
+func checkConfig() {
+	if envOr("APP_ENV", "production") == "dev" {
+		if internalServiceKey == "" {
+			internalServiceKey = "DEMO-ONLY-INSECURE-INTERNAL-KEY-CHANGE-ME"
+			log.Println("WARNING: INTERNAL_SERVICE_KEY not set — using the control-plane's own hardcoded demo default. Set this before deploying beyond localhost.")
+		}
+		return
+	}
+	switch {
+	case internalServiceKey == "":
+		log.Fatal("FATAL: INTERNAL_SERVICE_KEY is not set (set APP_ENV=dev for local demo use only)")
+	case strings.HasPrefix(internalServiceKey, "DEMO-ONLY-INSECURE"):
+		log.Fatal("FATAL: INTERNAL_SERVICE_KEY is still the hardcoded demo value")
+	case len(internalServiceKey) < minSecretLen:
+		log.Fatalf("FATAL: INTERNAL_SERVICE_KEY is shorter than %d characters", minSecretLen)
 	}
 }
 
@@ -62,18 +96,23 @@ func (c *countingConn) Read(b []byte) (int, error) {
 
 func main() {
 	flag.Parse()
+	checkConfig()
 
-	cert, err := tls.LoadX509KeyPair("gateway-cert.pem", "gateway-key.pem")
+	cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
 	if err != nil {
 		log.Fatalf("failed to load TLS cert (run scripts/gen-cert.sh first): %v", err)
 	}
-	tlsConfig := &tls.Config{Certificates: []tls.Certificate{cert}}
+	tlsConfig := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 
-	listener, err := tls.Listen("tcp", ":9443", tlsConfig)
+	listener, err := tls.Listen("tcp", *listenAddr, tlsConfig)
 	if err != nil {
 		log.Fatalf("listen failed: %v", err)
 	}
-	log.Printf("gateway listening on :9443, control-plane at %s", *controlPlaneURL)
+	log.Printf("gateway listening on %s, control-plane at %s", *listenAddr, *controlPlaneURL)
+
+	if *healthAddr != "" {
+		go serveHealth(*healthAddr)
+	}
 
 	for {
 		conn, err := listener.Accept()
@@ -82,6 +121,22 @@ func main() {
 			continue
 		}
 		go handleSession(conn)
+	}
+}
+
+// serveHealth exposes a plain-HTTP liveness endpoint on a separate port
+// (never the TLS relay port), for container orchestrators and load
+// balancers. It reports only that the process is up and accepting.
+func serveHealth(addr string) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"status":"ok"}`))
+	})
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	log.Printf("gateway health endpoint on %s/healthz", addr)
+	if err := srv.ListenAndServe(); err != nil {
+		log.Printf("health endpoint stopped: %v", err)
 	}
 }
 

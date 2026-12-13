@@ -32,7 +32,8 @@ sleep 2
 run_as_postgres psql -c "ALTER USER postgres PASSWORD 'demo_pw_local_only';" 2>/dev/null || true
 run_as_postgres psql -c "CREATE DATABASE bandwidth_platform;" 2>/dev/null || true
 run_as_postgres psql -d bandwidth_platform -c "CREATE EXTENSION IF NOT EXISTS pgcrypto;"
-run_as_postgres psql -d bandwidth_platform -f db/schema.sql
+# Schema is applied by `control-plane migrate up` after the build step
+# below (versioned migrations, see control-plane/migrations/).
 
 echo ""
 echo "=== 2. Auth secrets ==="
@@ -42,6 +43,7 @@ if [ -f .env ]; then
 else
   echo "Generating real random secrets into .env"
   cat > .env << EOF
+APP_ENV=dev
 ADMIN_API_KEY=$(openssl rand -hex 24)
 INTERNAL_SERVICE_KEY=$(openssl rand -hex 24)
 AUTH_SECRET=$(openssl rand -hex 24)
@@ -58,6 +60,7 @@ echo "=== 3. Build ==="
 (cd control-plane && go build -o control-plane .)
 (cd gateway && go build -o gateway .)
 (cd client/rust-relay && cargo build --release)
+./control-plane/control-plane migrate up
 [ -f gateway/gateway-cert.pem ] || bash scripts/gen-cert.sh
 
 echo ""

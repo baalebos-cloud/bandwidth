@@ -1,17 +1,31 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
 
-var store = NewStore()
+// store is initialised in main (not at package load) so that subcommands
+// such as `migrate` and the unit tests don't need a live database.
+var store *Store
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		os.Exit(runMigrateCommand(os.Args[2:]))
+	}
+	mustValidateConfig()
+	warnDemoSecrets()
+	store = NewStore()
+
 	mux := http.NewServeMux()
+
+	// --- Liveness/readiness (no auth; reveals nothing but up/down) ---
+	mux.HandleFunc("/healthz", handleHealth)
 
 	// --- User auth (OTP login) ---
 	mux.HandleFunc("/v1/auth/request-otp", handleRequestOTP)
@@ -43,8 +57,8 @@ func main() {
 	// --- Internal service-to-service (Bearer: INTERNAL_SERVICE_KEY) ---
 	mux.HandleFunc("/v1/sessions/validate", requireInternalService(handleValidateSession)) // called by the gateway
 	mux.HandleFunc("/v1/sessions/finalize", requireInternalService(handleFinalizeSession)) // called by the gateway
-	mux.HandleFunc("/v1/ledger/reserve", requireInternalService(handleLedgerReserve))       // called by the payout engine
-	mux.HandleFunc("/v1/ledger/reverse", requireInternalService(handleLedgerReverse))       // called by the payout engine
+	mux.HandleFunc("/v1/ledger/reserve", requireInternalService(handleLedgerReserve))      // called by the payout engine
+	mux.HandleFunc("/v1/ledger/reverse", requireInternalService(handleLedgerReverse))      // called by the payout engine
 
 	log.Println("control-plane listening on :8080")
 	if adminAPIKey == "" {
@@ -66,6 +80,16 @@ func withCORS(h http.Handler) http.Handler {
 		}
 		h.ServeHTTP(w, r)
 	})
+}
+
+func handleHealth(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := store.db.PingContext(ctx); err != nil {
+		writeJSON(w, 503, map[string]string{"status": "unavailable", "database": "down"})
+		return
+	}
+	writeJSON(w, 200, map[string]string{"status": "ok"})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

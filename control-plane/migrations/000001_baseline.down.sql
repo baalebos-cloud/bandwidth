@@ -1,0 +1,9 @@
+DROP TABLE IF EXISTS otp_requests;
+DROP TABLE IF EXISTS node_heartbeats;
+DROP TABLE IF EXISTS payout_requests;
+DROP TABLE IF EXISTS fraud_score_log;
+DROP TABLE IF EXISTS bandwidth_sessions;
+DROP TABLE IF EXISTS ledger_entries;
+DROP TABLE IF EXISTS enterprise_clients;
+DROP TABLE IF EXISTS nodes;
+DROP TABLE IF EXISTS users;

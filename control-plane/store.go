@@ -6,7 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
-	"os"
+	"log"
 	"time"
 
 	_ "github.com/lib/pq"
@@ -81,16 +81,22 @@ type Store struct {
 }
 
 func NewStore() *Store {
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
-		dsn = "postgres://postgres:demo_pw_local_only@127.0.0.1:5432/bandwidth_platform?sslmode=disable"
-	}
-	db, err := sql.Open("postgres", dsn)
+	db, err := sql.Open("postgres", databaseURL())
 	if err != nil {
 		panic(fmt.Sprintf("failed to open database: %v", err))
 	}
-	if err := db.Ping(); err != nil {
-		panic(fmt.Sprintf("failed to connect to database (is Postgres running and DATABASE_URL correct?): %v", err))
+	// Retry briefly: in containerised deployments the database (or its DNS
+	// name) can lag the application by a few seconds at startup.
+	var pingErr error
+	for attempt := 1; attempt <= 15; attempt++ {
+		if pingErr = db.Ping(); pingErr == nil {
+			break
+		}
+		log.Printf("database not reachable yet (attempt %d/15): %v", attempt, pingErr)
+		time.Sleep(2 * time.Second)
+	}
+	if pingErr != nil {
+		panic(fmt.Sprintf("failed to connect to database (is Postgres running and DATABASE_URL correct?): %v", pingErr))
 	}
 	db.SetMaxOpenConns(20)
 	return &Store{db: db}

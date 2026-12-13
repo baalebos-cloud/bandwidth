@@ -25,10 +25,15 @@ import (
 
 var authSecret = []byte(envOr("AUTH_SECRET", "DEMO-ONLY-INSECURE-SECRET-CHANGE-ME"))
 
-func init() {
-	if os.Getenv("AUTH_SECRET") == "" {
-		fmt.Println("WARNING: AUTH_SECRET not set — using a hardcoded demo secret.")
-		fmt.Println("This is fine for local testing and MUST be set to a real random value before this leaves localhost.")
+// warnDemoSecrets keeps the original loud startup warning for every
+// secret that fell back to its DEMO-ONLY-INSECURE value. Outside
+// APP_ENV=dev, mustValidateConfig has already refused to start by now.
+func warnDemoSecrets() {
+	for _, name := range []string{"AUTH_SECRET", "INTERNAL_SERVICE_KEY"} {
+		if os.Getenv(name) == "" {
+			fmt.Printf("WARNING: %s not set — using a hardcoded DEMO-ONLY-INSECURE value.\n", name)
+			fmt.Println("This is fine for local testing and MUST be set to a real random value before this leaves localhost.")
+		}
 	}
 }
 

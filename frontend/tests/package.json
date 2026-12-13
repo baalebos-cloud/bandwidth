@@ -1,0 +1,7 @@
+{
+  "name": "frontend-ui-tests",
+  "private": true,
+  "description": "Real-browser (Playwright) tests for the three frontends",
+  "scripts": { "test": "node ui-test.js" },
+  "devDependencies": { "playwright": "1.63.0" }
+}

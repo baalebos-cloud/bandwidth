@@ -161,6 +161,39 @@ variables (see `.env.example`) before this runs anywhere but localhost.
 
 ## Running it
 
+### Quick start with Docker (recommended)
+
+Requires Docker with the Compose plugin, plus Rust (for the reference
+client) and Node 20+ (for the browser suite).
+
+```bash
+make env certs   # generate .env (random secrets, APP_ENV=dev) and the demo TLS cert
+make up          # build all images, run migrations, start everything, wait for healthchecks
+make test-unit   # Go/Node/Python unit tests (no stack needed)
+make test-e2e    # backend suite (30 assertions) + browser suite (20 assertions)
+make schema-check
+make down        # or `make clean` to also drop the database volume
+```
+
+Every service exposes a health endpoint (`/healthz` on control-plane
+:8080, payout-engine :8081 and gateway :9090; `/health` on fraud-service
+:8082), and the test targets run a real HTTP pre-flight
+(`scripts/preflight.sh`) before any suite. CI (`.github/workflows/ci.yml`)
+runs the same targets on every pull request.
+
+**Configuration guard.** Every backend service reads `APP_ENV`. With
+`APP_ENV=dev` the demo fallbacks behave as described below. With any
+other value (the default is `production`) the service refuses to start if
+a required secret is unset, still a `DEMO-ONLY-INSECURE` value, or shorter
+than 32 characters.
+
+**Schema changes** go in a new numbered file in
+`control-plane/migrations/` (applied by `control-plane migrate up`, which
+compose runs automatically), and `db/schema.sql` must be updated to match.
+`make schema-check` fails if they drift.
+
+### Manual setup (no Docker)
+
 Requires Go 1.22+ (plus Go 1.23+ only if rebuilding `wireguard-go`), Rust/
 Cargo, Node.js, Python 3 with `flask`/`scikit-learn`/`joblib` installed,
 and PostgreSQL. **Everything must run in one continuous shell session** —
@@ -174,7 +207,7 @@ service postgresql start
 sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'demo_pw_local_only';"
 sudo -u postgres createdb bandwidth_platform
 sudo -u postgres psql -d bandwidth_platform -c "CREATE EXTENSION IF NOT EXISTS pgcrypto;"
-sudo -u postgres psql -d bandwidth_platform -f db/schema.sql
+# (schema is applied in step 3 with `control-plane migrate up`)
 
 # 2. Generate a local demo cert
 ./scripts/gen-cert.sh
@@ -183,12 +216,14 @@ sudo -u postgres psql -d bandwidth_platform -f db/schema.sql
 (cd control-plane && go build -o control-plane .)
 (cd gateway && go build -o gateway .)
 (cd client/rust-relay && cargo build --release)
+./control-plane/control-plane migrate up   # applies control-plane/migrations/
 
 # 4. Set the auth secrets (all fall back to loud, obviously-fake demo
 #    defaults if unset — fine for local testing, never for anything else)
 export ADMIN_API_KEY="pick-a-real-random-value"
 export INTERNAL_SERVICE_KEY="pick-a-different-real-random-value"
 export AUTH_SECRET="pick-a-third-real-random-value"
+export APP_ENV=dev   # local demo; omit for production-mode secret checks
 
 # 5. Start every backend service (control-plane reads DATABASE_URL, or
 #    falls back to the same credentials used above — see .env.example).
