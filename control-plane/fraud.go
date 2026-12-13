@@ -48,7 +48,13 @@ func scoreSessionForFraud(sessionID, nodeID string, gatewayBytes, clientBytes ui
 	})
 
 	client := http.Client{Timeout: 2 * time.Second} // fraud scoring must never meaningfully delay finalization
-	resp, err := client.Post(fraudServiceURL+"/score", "application/json", bytes.NewReader(reqBody))
+	req, err := http.NewRequest(http.MethodPost, fraudServiceURL+"/score", bytes.NewReader(reqBody))
+	if err != nil {
+		return 0, false, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+internalServiceKey)
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, false, false
 	}

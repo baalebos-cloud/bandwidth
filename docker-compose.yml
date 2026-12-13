@@ -1,0 +1,102 @@
+# Full local stack: Postgres, migrations, the four backend services and
+# the three frontends, on the same ports the docs and test suites use.
+#
+#   make env certs   # once: generate .env secrets and the gateway's demo TLS cert
+#   make up          # build and start everything, wait until healthy
+#   make test-e2e    # run scripts/backend-test.sh + frontend/tests/ui-test.js
+#
+# Secrets come from .env (see .env.example); compose refuses to start if
+# they are missing rather than falling back to demo values.
+name: bandwidth
+
+x-secrets: &secrets
+  APP_ENV: ${APP_ENV:-dev}
+  ADMIN_API_KEY: ${ADMIN_API_KEY:?set ADMIN_API_KEY in .env (run make env)}
+  INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:?set INTERNAL_SERVICE_KEY in .env (run make env)}
+  AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET in .env (run make env)}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: bandwidth_platform
+      POSTGRES_USER: bandwidth
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bandwidth_local_only}
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bandwidth -d bandwidth_platform"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build: ./control-plane
+    command: ["migrate", "up"]
+    environment:
+      DATABASE_URL: postgres://bandwidth:${POSTGRES_PASSWORD:-bandwidth_local_only}@postgres:5432/bandwidth_platform?sslmode=disable
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  fraud-service:
+    build: ./fraud-service
+    environment:
+      APP_ENV: ${APP_ENV:-dev}
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:?set INTERNAL_SERVICE_KEY in .env (run make env)}
+    ports: ["127.0.0.1:8082:8082"]
+
+  control-plane:
+    build: ./control-plane
+    environment:
+      <<: *secrets
+      DATABASE_URL: postgres://bandwidth:${POSTGRES_PASSWORD:-bandwidth_local_only}@postgres:5432/bandwidth_platform?sslmode=disable
+      FRAUD_SERVICE_URL: http://fraud-service:8082
+      OTP_COOLDOWN_SECONDS: ${OTP_COOLDOWN_SECONDS:-60}
+      OTP_PHONE_HOURLY_LIMIT: ${OTP_PHONE_HOURLY_LIMIT:-5}
+      OTP_IP_HOURLY_LIMIT: ${OTP_IP_HOURLY_LIMIT:-30}
+      ENTERPRISE_SIGNUP_HOURLY_LIMIT: ${ENTERPRISE_SIGNUP_HOURLY_LIMIT:-10}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      fraud-service: { condition: service_started }
+
+  gateway:
+    build: ./gateway
+    environment:
+      APP_ENV: ${APP_ENV:-dev}
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:?set INTERNAL_SERVICE_KEY in .env}
+      CONTROL_PLANE_URL: http://control-plane:8080
+      TLS_CERT_FILE: /certs/gateway-cert.pem
+      TLS_KEY_FILE: /certs/gateway-key.pem
+    volumes:
+      - ./gateway/gateway-cert.pem:/certs/gateway-cert.pem:ro
+      - ./gateway/gateway-key.pem:/certs/gateway-key.pem:ro
+    ports: ["127.0.0.1:9443:9443", "127.0.0.1:9090:9090"]
+    depends_on:
+      control-plane: { condition: service_healthy }
+
+  payout-engine:
+    build: ./payout-engine
+    environment:
+      <<: *secrets
+      CONTROL_PLANE_URL: http://control-plane:8080
+      # Leave VTPASS_* unset to use the mock provider. Never set
+      # VTPASS_ENV=live before the sandbox integration is verified.
+      VTPASS_API_KEY: ${VTPASS_API_KEY:-}
+      VTPASS_SECRET_KEY: ${VTPASS_SECRET_KEY:-}
+      VTPASS_ENV: ${VTPASS_ENV:-sandbox}
+    ports: ["127.0.0.1:8081:8081"]
+    depends_on:
+      control-plane: { condition: service_healthy }
+
+  frontends:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:8090:8090"
+      - "127.0.0.1:8091:8091"
+      - "127.0.0.1:8092:8092"
+
+volumes:
+  pgdata:

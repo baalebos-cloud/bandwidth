@@ -1,0 +1,12 @@
+{
+  "name": "payout-engine",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Idempotent payout orchestrator for the bandwidth platform",
+  "main": "server.js",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.js"
+  }
+}

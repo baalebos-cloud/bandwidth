@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Unit tests and static checks
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: bandwidth_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ci -d bandwidth_test"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+    env:
+      # Enables the control plane's database integration tests (concurrency,
+      # idempotency, reconciliation) against a disposable database.
+      TEST_DATABASE_URL: postgres://ci:ci@127.0.0.1:5432/bandwidth_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: |
+            control-plane/go.sum
+            gateway/go.mod
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l control-plane gateway)
+          if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
+      - name: Go vet + test (control-plane, gateway)
+        run: make test-go
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Node tests (payout-engine)
+        run: make test-node
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: fraud-service/requirements-dev.txt
+      - name: Python tests (fraud-service)
+        run: |
+          pip install -r fraud-service/requirements-dev.txt
+          make test-python
+
+      - name: Rust reference client builds
+        run: make relay-client
+
+      - name: Shell scripts parse
+        run: for f in scripts/*.sh wireguard/*.sh; do bash -n "$f"; done
+
+  e2e:
+    name: Live stack (schema drift, backend suite, browser suite)
+    runs-on: ubuntu-24.04
+    needs: unit
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate secrets and demo TLS cert
+        run: make env certs
+
+      - name: Start the stack and wait for every healthcheck
+        run: make up
+
+      - name: Schema drift check (db/schema.sql vs migrations)
+        run: set -a && source .env && set +a && make schema-check
+
+      - name: Backend live suite
+        run: make test-backend
+
+      - name: Ledger reconciliation after the backend suite
+        run: docker compose run --rm --entrypoint control-plane migrate reconcile
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Playwright
+        working-directory: frontend/tests
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Browser suite
+        run: make test-ui
+
+      - name: Service logs on failure
+        if: failure()
+        run: docker compose logs --no-color > compose-logs.txt; tail -n 200 compose-logs.txt
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-diagnostics
+          path: |
+            compose-logs.txt
+            /tmp/ui-test-screenshots
+            /tmp/relay_test_output.log
+          if-no-files-found: ignore
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

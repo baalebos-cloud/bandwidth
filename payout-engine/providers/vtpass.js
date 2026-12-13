@@ -29,14 +29,18 @@ const BASE_URL = (process.env.VTPASS_ENV === 'live')
 const SERVICE_ID_BY_NETWORK = { MTN: 'mtn', AIRTEL: 'airtel', GLO: 'glo', '9MOBILE': 'etisalat' };
 
 // VTpass's mandated request_id shape: first 12 chars numeric, date-prefixed,
-// in Africa/Lagos time (UTC+1, no DST) — built without a timezone library
-// dependency since the offset is fixed.
-function buildRequestID() {
-  const lagos = new Date(Date.now() + 60 * 60 * 1000); // UTC+1, fixed offset
+// in Africa/Lagos time (UTC+1, no DST). The suffix is derived from our own
+// payout id, so a request id is unique per payout and the orchestrator
+// can persist it BEFORE sending (and requery it after a crash).
+function lagosPrefix(now = Date.now()) {
+  const lagos = new Date(now + 60 * 60 * 1000); // UTC+1, fixed offset
   const pad = (n) => String(n).padStart(2, '0');
-  const prefix = `${lagos.getUTCFullYear()}${pad(lagos.getUTCMonth() + 1)}${pad(lagos.getUTCDate())}${pad(lagos.getUTCHours())}${pad(lagos.getUTCMinutes())}`;
-  const suffix = Math.random().toString(36).slice(2, 10);
-  return prefix + suffix; // 12 numeric + alnum suffix, matches documented format
+  return `${lagos.getUTCFullYear()}${pad(lagos.getUTCMonth() + 1)}${pad(lagos.getUTCDate())}${pad(lagos.getUTCHours())}${pad(lagos.getUTCMinutes())}`;
+}
+
+function buildRequestID(payoutId = '', now = Date.now()) {
+  const suffix = String(payoutId).replace(/[^A-Za-z0-9]/g, '').slice(0, 20) || Math.random().toString(36).slice(2, 10);
+  return lagosPrefix(now) + suffix;
 }
 
 function vtpassRequest(path, body) {
@@ -78,54 +82,61 @@ function vtpassRequest(path, body) {
   });
 }
 
+// Response codes that mean VTpass did NOT process the purchase, so it is
+// safe to fail over or refund. Everything else (including 000 with a
+// non-"delivered" status, 099 "processing", 014 "request id exists" and
+// 019 "possible duplicate") is treated as AMBIGUOUS and goes to
+// needs_review. This list is from VTpass's public documentation and MUST be
+// re-verified against the sandbox before VTPASS_ENV=live.
+const DEFINITIVE_FAILURE_CODES = new Set(['011', '012', '013', '016', '017', '018', '021', '022', '023', '024', '027', '028', '031', '034', '035']);
+
 const vtpassProvider = {
-  name: 'vtpass_live',
+  name: 'vtpass',
+  // VTpass may not index a transaction immediately; "not found" on requery
+  // is not proof that nothing was sent.
+  notFoundIsDefinitive: false,
+
+  newRequestId(payout) {
+    return buildRequestID(payout.id);
+  },
 
   async send(payout) {
     const serviceID = SERVICE_ID_BY_NETWORK[(payout.network || '').toUpperCase()];
-    if (!serviceID) throw Object.assign(new Error(`unsupported network: ${payout.network}`), { code: 'REJECTED' });
+    if (!serviceID) throw Object.assign(new Error(`unsupported network: ${payout.network}`), { code: 'UNSUPPORTED' });
 
-    const requestId = buildRequestID();
-    let result;
-    try {
-      result = await vtpassRequest('/api/pay', {
-        request_id: requestId,
-        serviceID,
-        amount: (payout.amount / 100).toFixed(2), // payout.amount is minor units (kobo); VTpass wants naira
-        phone: payout.phone,
-      });
-    } catch (err) {
-      if (err.code === 'TIMEOUT') { err.vtpassRequestId = requestId; throw err; } // caller will requery on this
-      throw err;
-    }
+    const requestId = payout.providerRequestId || buildRequestID(payout.id);
+    const result = await vtpassRequest('/api/pay', {
+      request_id: requestId,
+      serviceID,
+      amount: (payout.amount / 100).toFixed(2), // payout.amount is minor units (kobo); VTpass wants naira
+      phone: payout.phone,
+    }); // TIMEOUT / NETWORK_ERROR propagate: the orchestrator requeries them
 
     const { code, response_description } = result.body || {};
-    if (code === '000' && response_description === 'TRANSACTION SUCCESSFUL') {
+    const txStatus = result.body?.content?.transactions?.status;
+    if (code === '000' && (txStatus === 'delivered' || response_description === 'TRANSACTION SUCCESSFUL')) {
       return { status: 'success', providerReference: requestId };
     }
-    // VTpass returned a definitive non-success code — not an ambiguous
-    // timeout, so this is safe to treat as a real rejection.
-    const err = new Error(`VTpass rejected: code=${code} desc=${response_description}`);
-    err.code = 'REJECTED';
-    err.vtpassRequestId = requestId;
+    const err = new Error(`VTpass: code=${code} status=${txStatus || '-'} desc=${response_description}`);
+    err.code = DEFINITIVE_FAILURE_CODES.has(code) ? 'REJECTED' : 'AMBIGUOUS';
     throw err;
   },
 
-  // Called by the orchestrator's requery-before-retry logic on an ambiguous
-  // timeout — this is the exact mechanism the payout engine's design
-  // depends on, now wired to VTpass's real /api/requery endpoint.
-  async queryStatus(idempotencyKeyOrVtpassRequestId) {
+  // Requery by OUR request_id (the one sent to /api/pay), never by the
+  // orchestrator's idempotency key.
+  async queryStatus(requestId) {
+    let result;
     try {
-      const result = await vtpassRequest('/api/requery', { request_id: idempotencyKeyOrVtpassRequestId });
-      const status = result.body?.content?.transactions?.status;
-      if (status === 'delivered') return 'success';
-      if (status === 'pending') return 'pending'; // caller should NOT retry yet on this
-      if (status === 'failed' || status === 'reversed') return 'failed';
-      return 'not_found';
+      result = await vtpassRequest('/api/requery', { request_id: requestId });
     } catch (err) {
-      return 'not_found'; // can't confirm — caller treats conservatively
+      return 'unknown'; // could not ask: NOT evidence of failure
     }
+    const status = result.body?.content?.transactions?.status;
+    if (status === 'delivered') return 'success';
+    if (status === 'failed' || status === 'reversed') return 'failed';
+    if (status === 'pending' || status === 'initiated') return 'pending';
+    return 'not_found';
   },
 };
 
-module.exports = { vtpassProvider, buildRequestID, SERVICE_ID_BY_NETWORK };
+module.exports = { vtpassProvider, buildRequestID, SERVICE_ID_BY_NETWORK, DEFINITIVE_FAILURE_CODES };

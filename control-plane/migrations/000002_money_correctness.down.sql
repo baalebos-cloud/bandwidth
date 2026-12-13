@@ -1,0 +1,12 @@
+ALTER TABLE payout_requests DROP CONSTRAINT IF EXISTS payout_requests_amount_check;
+ALTER TABLE payout_requests DROP CONSTRAINT IF EXISTS payout_requests_status_check;
+DROP INDEX IF EXISTS idx_payout_status;
+DROP INDEX IF EXISTS uq_payout_idempotency;
+ALTER TABLE payout_requests DROP COLUMN IF EXISTS provider_request_id;
+ALTER TABLE payout_requests DROP COLUMN IF EXISTS network;
+ALTER TABLE payout_requests DROP COLUMN IF EXISTS phone;
+ALTER TABLE payout_requests ADD CONSTRAINT payout_requests_idempotency_key_key UNIQUE (idempotency_key);
+ALTER TABLE bandwidth_sessions DROP COLUMN IF EXISTS credited_minor_units;
+ALTER TABLE bandwidth_sessions DROP COLUMN IF EXISTS claimed_at;
+DROP INDEX IF EXISTS idx_ledger_group;
+DROP INDEX IF EXISTS uq_ledger_reference;

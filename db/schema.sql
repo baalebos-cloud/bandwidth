@@ -1,5 +1,10 @@
--- Bandwidth Monetization Platform — Core Schema (v2, corrected)
+-- Bandwidth Monetization Platform — Core Schema (v4)
 -- Append-only ledger. No mutable balance columns anywhere.
+--
+-- This file is a readable SNAPSHOT of the full current schema. Changes are
+-- made as versioned migrations in control-plane/migrations/ (applied with
+-- `control-plane migrate up`), and this file is updated to match.
+-- `make schema-check` fails if the two drift apart.
 
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY, -- caller-supplied identifier (e.g. "user_demo_1"), not a generated UUID —
@@ -10,7 +15,8 @@ CREATE TABLE IF NOT EXISTS users (
     kyc_status VARCHAR(20) NOT NULL DEFAULT 'unverified',
     preferred_payout_rail VARCHAR(20) NOT NULL DEFAULT 'vtu', -- vtu, mpesa, pix, stripe, bank
     status VARCHAR(20) NOT NULL DEFAULT 'active',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    tokens_valid_after TIMESTAMPTZ -- "sign out everywhere": tokens issued before this are revoked
 );
 
 CREATE TABLE IF NOT EXISTS nodes (
@@ -37,9 +43,13 @@ CREATE TABLE IF NOT EXISTS enterprise_clients (
     tier VARCHAR(20) NOT NULL DEFAULT 'trial',
     rate_limit_gb_daily INTEGER NOT NULL DEFAULT 5,
     rejection_reason TEXT,
-    api_key VARCHAR(64), -- demo: stored plain for local dev visibility; production should store api_key_hash only
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    api_key_hash VARCHAR(64),   -- SHA-256 hex of the API key; the key itself is never stored
+    api_key_prefix VARCHAR(16), -- first characters of the key, for display only
+    registered_ip VARCHAR(64)   -- sign-up rate limiting
 );
+CREATE UNIQUE INDEX IF NOT EXISTS uq_enterprise_api_key_hash ON enterprise_clients (api_key_hash);
+CREATE INDEX IF NOT EXISTS idx_enterprise_registered_ip ON enterprise_clients (registered_ip, created_at);
 
 -- Append-only double-entry ledger. Spendable balance is always derived
 -- (SUM(credit) - SUM(debit) per account_id) — never write a balance directly.
@@ -59,6 +69,12 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_account ON ledger_entries(account_id, created_at);
+-- One (reference, account, direction) can be booked once: a replayed
+-- finalize, reservation, reversal or settlement fails instead of moving
+-- money twice.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ledger_reference
+    ON ledger_entries (reference_type, reference_id, account_id, direction);
+CREATE INDEX IF NOT EXISTS idx_ledger_group ON ledger_entries (entry_group_id);
 
 CREATE TABLE IF NOT EXISTS bandwidth_sessions (
     session_id UUID PRIMARY KEY,
@@ -70,9 +86,11 @@ CREATE TABLE IF NOT EXISTS bandwidth_sessions (
     gateway_confirmed_bytes BIGINT NOT NULL DEFAULT 0, -- source of truth for payment
     client_reported_bytes BIGINT,                       -- diagnostic / fraud signal only
     dest_category VARCHAR(30),
-    status VARCHAR(20) NOT NULL DEFAULT 'open', -- open, finalized, rejected
+    status VARCHAR(20) NOT NULL DEFAULT 'open', -- open -> active (claimed by one gateway connection) -> finalized
     ml_fraud_score NUMERIC(6,5),   -- 0.0 (looks fine) to 1.0 (high risk), from the fraud-scoring service
-    ml_fraud_flag BOOLEAN NOT NULL DEFAULT false
+    ml_fraud_flag BOOLEAN NOT NULL DEFAULT false,
+    claimed_at TIMESTAMPTZ,
+    credited_minor_units BIGINT
 );
 
 -- Every call to the fraud-scoring service is logged here, independent of
@@ -96,12 +114,20 @@ CREATE TABLE IF NOT EXISTS payout_requests (
     rail VARCHAR(20) NOT NULL,
     provider VARCHAR(30),
     provider_reference VARCHAR(100),
-    idempotency_key VARCHAR(64) UNIQUE NOT NULL,
-    status VARCHAR(20) NOT NULL DEFAULT 'pending', -- pending, reserved, submitted, success, failed, reversed
+    idempotency_key VARCHAR(64) NOT NULL, -- client-supplied, unique per user (uq_payout_idempotency)
+    status VARCHAR(20) NOT NULL DEFAULT 'pending', -- reserved, submitted, success, failed, needs_review
     failure_reason TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    phone VARCHAR(20),
+    network VARCHAR(20),
+    provider_request_id VARCHAR(100),
+    CONSTRAINT payout_requests_status_check
+        CHECK (status IN ('reserved', 'submitted', 'success', 'failed', 'needs_review')),
+    CONSTRAINT payout_requests_amount_check CHECK (amount_minor_units > 0)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS uq_payout_idempotency ON payout_requests (user_id, idempotency_key);
+CREATE INDEX IF NOT EXISTS idx_payout_status ON payout_requests (status, updated_at);
 
 CREATE TABLE IF NOT EXISTS node_heartbeats (
     node_id UUID NOT NULL REFERENCES nodes(id),
@@ -122,6 +148,17 @@ CREATE TABLE IF NOT EXISTS otp_requests (
     expires_at TIMESTAMPTZ NOT NULL,
     consumed_at TIMESTAMPTZ,
     attempt_count INTEGER NOT NULL DEFAULT 0,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    request_ip VARCHAR(64) -- per-IP rate limiting
 );
 CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_requests(phone_number, created_at);
+CREATE INDEX IF NOT EXISTS idx_otp_ip ON otp_requests (request_ip, created_at);
+
+-- Logged-out user tokens (by jti), kept until the token would have expired.
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+    jti VARCHAR(64) PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expiry ON revoked_tokens (expires_at);
