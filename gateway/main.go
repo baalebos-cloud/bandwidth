@@ -13,6 +13,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -78,8 +79,12 @@ func doAuthedPost(url string, body []byte) (*http.Response, error) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+internalServiceKey)
-	return http.DefaultClient.Do(req)
+	return controlPlaneClient.Do(req)
 }
+
+// controlPlaneClient bounds every control-plane call; the default client
+// has no timeout and could hang a relay goroutine forever.
+var controlPlaneClient = &http.Client{Timeout: 10 * time.Second}
 
 type countingConn struct {
 	net.Conn
@@ -207,16 +212,38 @@ func validateSessionWithControlPlane(sessionID, token string) bool {
 	return out.Valid
 }
 
-func finalizeSessionWithControlPlane(sessionID string, gatewayConfirmedBytes uint64) {
+// finalizeSessionWithControlPlane reports the gateway's own byte count.
+// The control plane's finalize is idempotent (a replay returns 409 and
+// credits nothing), so the gateway can safely retry transient failures
+// instead of silently dropping a node's earnings.
+func finalizeSessionWithControlPlane(sessionID string, gatewayConfirmedBytes uint64) bool {
 	body, _ := json.Marshal(map[string]any{
 		"SessionID":             sessionID,
 		"GatewayConfirmedBytes": gatewayConfirmedBytes,
 		"ClientReportedBytes":   gatewayConfirmedBytes, // demo client is honest; see rust-relay for the field's real purpose
 	})
-	resp, err := doAuthedPost(*controlPlaneURL+"/v1/sessions/finalize", body)
-	if err != nil {
-		log.Printf("control-plane finalize call failed: %v", err)
-		return
+	backoff := 500 * time.Millisecond
+	for attempt := 1; attempt <= finalizeAttempts; attempt++ {
+		resp, err := doAuthedPost(*controlPlaneURL+"/v1/sessions/finalize", body)
+		if err == nil {
+			resp.Body.Close()
+			switch {
+			case resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusConflict:
+				return true // finalized now, or already finalized by an earlier attempt
+			case resp.StatusCode < 500:
+				log.Printf("session %s finalize rejected with %d; not retrying", sessionID, resp.StatusCode)
+				return false
+			}
+			err = fmt.Errorf("status %d", resp.StatusCode)
+		}
+		log.Printf("session %s finalize attempt %d/%d failed: %v", sessionID, attempt, finalizeAttempts, err)
+		if attempt < finalizeAttempts {
+			time.Sleep(backoff)
+			backoff *= 2
+		}
 	}
-	defer resp.Body.Close()
+	log.Printf("session %s FINALIZE FAILED after %d attempts — GATEWAY_CONFIRMED_BYTES=%d must be finalized manually", sessionID, finalizeAttempts, gatewayConfirmedBytes)
+	return false
 }
+
+const finalizeAttempts = 5

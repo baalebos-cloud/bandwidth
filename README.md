@@ -91,6 +91,40 @@ Concretely, in `control-plane/store.go` (now Postgres-backed):
   it just means the session goes out unscored (visible in the admin
   console as "unscored").
 
+## Money-movement guarantees (Phase 1)
+
+All of these are covered by database integration tests in
+`control-plane/store_integration_test.go` (run in CI against a real
+Postgres) and by section 11 of `scripts/backend-test.sh`:
+
+- **A session is credited at most once.** Finalize locks the session row,
+  only finalizes an `open`/`active` session, and books the earning in the
+  same transaction; a replay returns `409` and credits nothing. A unique
+  index on `(reference_type, reference_id, account_id, direction)` backs
+  this up for every ledger booking.
+- **One gateway connection per session token.** Validation atomically
+  claims the session (`open → active`); a second connection is refused.
+- **Earnings use integer arithmetic** (`EARNING_RATE_MINOR_PER_GIB`,
+  default 40000 = NGN 400/GiB, rounding down). A 0-byte session earns
+  nothing (previously it earned a 1-unit minimum).
+- **No overdrafts.** Every balance check and debit runs in one transaction
+  under a per-account advisory lock.
+- **Payouts are persisted and idempotent.** `payout_requests` lives in
+  Postgres (it used to be in payout-engine memory). Clients send an
+  `Idempotency-Key` header; a replay returns the original payout. Each
+  state change (`reserved → submitted → success | failed | needs_review`)
+  is booked in the same transaction as its ledger entries: success moves
+  the funds from `payout_clearing` to `payout_settled`; failure returns
+  them to the user exactly once.
+- **Ambiguous provider outcomes never pay twice.** A timeout, network error,
+  "pending" or failed requery puts the payout in `needs_review`, with no
+  failover to the secondary provider and no refund. A recovery sweep
+  re-queries those payouts and resolves them only on a definitive answer.
+- **Reconciliation.** `make reconcile` (or `GET /v1/admin/reconciliation`)
+  checks that entry groups balance, every payout has its reservation,
+  failed payouts are reversed, successful ones settled, no payout is both,
+  no session is credited twice and no wallet is negative.
+
 ## Authentication
 
 Every endpoint that needs to know "who is asking" now actually checks,
@@ -318,14 +352,14 @@ this automatically as part of the full setup.
 
 ```bash
 cd payout-engine
-node demo.js
+node demo.js    # every outcome path, against an in-memory control plane
+npm test        # orchestrator, validation and HTTP tests
 ```
 
-Watch for the `[requery]` line — the fix for the double-refund bug
-identified in an earlier draft: on a simulated ambiguous provider
-timeout, the orchestrator queries transaction status before deciding to
-retry or refund, rather than assuming failure and refunding money that
-was actually already sent.
+The demo shows the four outcome paths: clean success; a timeout where the
+provider actually paid (recovered by requery, not retried, not refunded);
+an ambiguous "pending" outcome (parked in `needs_review`, no failover, no
+refund); and a definitive rejection by both providers (refunded once).
 
 ### WireGuard (standalone proof)
 

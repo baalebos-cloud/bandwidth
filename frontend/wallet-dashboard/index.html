@@ -250,8 +250,13 @@ async function loadActivity(){
 function loadAll(){ loadWallet(); loadActivity(); }
 
 let redeemType = 'airtime';
+// One idempotency key per redemption attempt: a double click or a retry
+// after a network error replays the same request instead of paying twice.
+let redeemKey = null;
+function newRedeemKey(){ return (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(36).slice(2)); }
 function openRedeem(type){
   redeemType = type;
+  redeemKey = newRedeemKey();
   document.getElementById('modal-title').textContent = type === 'airtime' ? 'Redeem as airtime' : 'Redeem as data bundle';
   document.getElementById('modal-status').innerHTML = '';
   document.getElementById('modal').classList.add('open');
@@ -271,7 +276,7 @@ async function submitRedeem(){
   }
   btn.disabled = true; btn.textContent = 'Processing…';
   const result = await fetchJSON(cfg.pe + '/v1/payouts', {
-    method: 'POST', headers: {'Content-Type':'application/json'},
+    method: 'POST', headers: {'Content-Type':'application/json', 'Idempotency-Key': redeemKey},
     body: JSON.stringify({ amount: Math.round(nairaAmount*100), rail: 'vtu', phone, network }) // userId comes from the Bearer token server-side now
   });
   btn.disabled = false; btn.textContent = 'Redeem';
@@ -280,12 +285,16 @@ async function submitRedeem(){
     statusEl.innerHTML = `<div class="status-note bad">${result.error || 'Could not reach the payout service.'}</div>`;
     return;
   }
+  if (result.status === 'success' || result.status === 'failed') redeemKey = newRedeemKey(); // attempt finished
   if (result.status === 'success'){
     statusEl.innerHTML = `<div class="status-note ok">Sent! ₦${nairaAmount} ${redeemType} is on its way to ${phone}.</div>`;
     loadAll();
     setTimeout(closeModal, 1600);
   } else if (result.status === 'failed'){
     statusEl.innerHTML = `<div class="status-note bad">Couldn't complete this redemption — your balance has been restored. (${result.failureReason || ''})</div>`;
+    loadAll();
+  } else if (result.status === 'needs_review'){
+    statusEl.innerHTML = `<div class="status-note ok">Your redemption is being confirmed with the provider. The amount is held until it completes or is refunded.</div>`;
     loadAll();
   } else {
     statusEl.innerHTML = `<div class="status-note ok">Request received — processing.</div>`;

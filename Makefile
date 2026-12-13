@@ -3,7 +3,7 @@ SHELL := /usr/bin/env bash
 .DEFAULT_GOAL := help
 COMPOSE ?= docker compose
 
-.PHONY: help env certs build up down logs ps migrate test test-unit test-go test-node test-python relay-client test-e2e test-backend test-ui schema-check clean
+.PHONY: help env certs build up down logs ps migrate test test-unit test-go test-node test-python relay-client test-e2e test-backend test-ui schema-check reconcile clean
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
@@ -57,6 +57,9 @@ test-backend: relay-client
 
 test-ui:
 	@set -a; source .env; set +a; bash scripts/preflight.sh && mkdir -p /tmp/ui-test-screenshots && node frontend/tests/ui-test.js
+
+reconcile: ## Check ledger, payout and session invariants on the running stack
+	$(COMPOSE) run --rm --entrypoint control-plane migrate reconcile
 
 schema-check: ## Fail if db/schema.sql drifts from what the migrations produce
 	bash scripts/schema-check.sh

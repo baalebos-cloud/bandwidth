@@ -1,5 +1,10 @@
--- Bandwidth Monetization Platform — Core Schema (v2, corrected)
+-- Bandwidth Monetization Platform — Core Schema (v3)
 -- Append-only ledger. No mutable balance columns anywhere.
+--
+-- This file is a readable SNAPSHOT of the full current schema. Changes are
+-- made as versioned migrations in control-plane/migrations/ (applied with
+-- `control-plane migrate up`), and this file is updated to match.
+-- `make schema-check` fails if the two drift apart.
 
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY, -- caller-supplied identifier (e.g. "user_demo_1"), not a generated UUID —
@@ -59,6 +64,12 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_account ON ledger_entries(account_id, created_at);
+-- One (reference, account, direction) can be booked once: a replayed
+-- finalize, reservation, reversal or settlement fails instead of moving
+-- money twice.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ledger_reference
+    ON ledger_entries (reference_type, reference_id, account_id, direction);
+CREATE INDEX IF NOT EXISTS idx_ledger_group ON ledger_entries (entry_group_id);
 
 CREATE TABLE IF NOT EXISTS bandwidth_sessions (
     session_id UUID PRIMARY KEY,
@@ -70,9 +81,11 @@ CREATE TABLE IF NOT EXISTS bandwidth_sessions (
     gateway_confirmed_bytes BIGINT NOT NULL DEFAULT 0, -- source of truth for payment
     client_reported_bytes BIGINT,                       -- diagnostic / fraud signal only
     dest_category VARCHAR(30),
-    status VARCHAR(20) NOT NULL DEFAULT 'open', -- open, finalized, rejected
+    status VARCHAR(20) NOT NULL DEFAULT 'open', -- open -> active (claimed by one gateway connection) -> finalized
     ml_fraud_score NUMERIC(6,5),   -- 0.0 (looks fine) to 1.0 (high risk), from the fraud-scoring service
-    ml_fraud_flag BOOLEAN NOT NULL DEFAULT false
+    ml_fraud_flag BOOLEAN NOT NULL DEFAULT false,
+    claimed_at TIMESTAMPTZ,
+    credited_minor_units BIGINT
 );
 
 -- Every call to the fraud-scoring service is logged here, independent of
@@ -96,12 +109,20 @@ CREATE TABLE IF NOT EXISTS payout_requests (
     rail VARCHAR(20) NOT NULL,
     provider VARCHAR(30),
     provider_reference VARCHAR(100),
-    idempotency_key VARCHAR(64) UNIQUE NOT NULL,
-    status VARCHAR(20) NOT NULL DEFAULT 'pending', -- pending, reserved, submitted, success, failed, reversed
+    idempotency_key VARCHAR(64) NOT NULL, -- client-supplied, unique per user (uq_payout_idempotency)
+    status VARCHAR(20) NOT NULL DEFAULT 'pending', -- reserved, submitted, success, failed, needs_review
     failure_reason TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    phone VARCHAR(20),
+    network VARCHAR(20),
+    provider_request_id VARCHAR(100),
+    CONSTRAINT payout_requests_status_check
+        CHECK (status IN ('reserved', 'submitted', 'success', 'failed', 'needs_review')),
+    CONSTRAINT payout_requests_amount_check CHECK (amount_minor_units > 0)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS uq_payout_idempotency ON payout_requests (user_id, idempotency_key);
+CREATE INDEX IF NOT EXISTS idx_payout_status ON payout_requests (status, updated_at);
 
 CREATE TABLE IF NOT EXISTS node_heartbeats (
     node_id UUID NOT NULL REFERENCES nodes(id),

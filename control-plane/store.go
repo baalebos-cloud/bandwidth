@@ -3,8 +3,10 @@ package main
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -277,82 +279,99 @@ func (s *Store) CreateSession(nodeID, enterpriseID string) (*BandwidthSession, e
 	return sess, nil
 }
 
-func (s *Store) ValidateSessionToken(sessionID, token string) bool {
-	var storedHash, status string
-	row := s.db.QueryRow(`SELECT session_token_hash, status FROM bandwidth_sessions WHERE session_id = $1`, sessionID)
-	if err := row.Scan(&storedHash, &status); err != nil {
+var (
+	errUnknownSession          = errors.New("unknown session")
+	errSessionAlreadyFinalized = errors.New("session already finalized")
+)
+
+// ClaimSession is what the gateway calls before relaying a single byte.
+// It verifies the session token and atomically moves the session from
+// 'open' to 'active', so each session token admits exactly one gateway
+// connection: a second concurrent (or later) connection with the same
+// token is refused instead of being metered and credited a second time.
+func (s *Store) ClaimSession(sessionID, token string) bool {
+	var storedHash string
+	if err := s.db.QueryRow(`SELECT session_token_hash FROM bandwidth_sessions WHERE session_id = $1 AND status = 'open'`, sessionID).Scan(&storedHash); err != nil {
 		return false
 	}
-	if status != "open" {
+	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(hashToken(token))) != 1 {
 		return false
 	}
-	return storedHash == hashToken(token)
+	res, err := s.db.Exec(`UPDATE bandwidth_sessions SET status = 'active', claimed_at = now() WHERE session_id = $1 AND status = 'open'`, sessionID)
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n == 1
 }
 
 // FinalizeSession is still the ONLY place bytes become ledger credit, using
-// only the gateway-confirmed figure. It also now calls the fraud-scoring
-// service (if configured) and persists the result either way — scoring
-// failures never block the session from finalizing, they just mean no
-// score gets recorded, which the ops console surfaces as "unscored".
-func (s *Store) FinalizeSession(sessionID string, gatewayConfirmedBytes, clientReportedBytes uint64) error {
-	var nodeID string
-	row := s.db.QueryRow(`SELECT node_id FROM bandwidth_sessions WHERE session_id = $1`, sessionID)
-	if err := row.Scan(&nodeID); err != nil {
-		return fmt.Errorf("unknown session")
+// only the gateway-confirmed figure. It is idempotent and race-free: the
+// session row is locked for the whole transaction, only an 'open' or
+// 'active' session can be finalized, and the earning is booked in the same
+// transaction as the status change (plus a unique ledger reference), so a
+// retried or concurrent finalize can never credit twice.
+//
+// Fraud scoring still runs (with its own 2s cap) and is still fail-open:
+// a scoring outage leaves the session unscored, never uncredited.
+func (s *Store) FinalizeSession(sessionID string, gatewayConfirmedBytes, clientReportedBytes uint64) (credited int64, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var nodeID, status string
+	err = tx.QueryRow(`SELECT node_id, status FROM bandwidth_sessions WHERE session_id = $1 FOR UPDATE`, sessionID).Scan(&nodeID, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, errUnknownSession
+	}
+	if err != nil {
+		return 0, err
+	}
+	if status == "finalized" {
+		return 0, errSessionAlreadyFinalized
+	}
+	if status != "open" && status != "active" {
+		return 0, fmt.Errorf("session cannot be finalized from status %q", status)
+	}
+
+	var userID string
+	if err := tx.QueryRow(`SELECT user_id FROM nodes WHERE id = $1`, nodeID).Scan(&userID); err != nil {
+		return 0, fmt.Errorf("session node lookup failed: %w", err)
 	}
 
 	score, flagged, scored := scoreSessionForFraud(sessionID, nodeID, gatewayConfirmedBytes, clientReportedBytes, s)
+	amount := creditForBytes(gatewayConfirmedBytes, earningRateMinorPerGiB)
 
+	var scoreArg, flagArg any
 	if scored {
-		s.db.Exec(
-			`UPDATE bandwidth_sessions SET status='finalized', gateway_confirmed_bytes=$2, client_reported_bytes=$3, ml_fraud_score=$4, ml_fraud_flag=$5 WHERE session_id=$1`,
-			sessionID, gatewayConfirmedBytes, clientReportedBytes, score, flagged)
-	} else {
-		s.db.Exec(
-			`UPDATE bandwidth_sessions SET status='finalized', gateway_confirmed_bytes=$2, client_reported_bytes=$3 WHERE session_id=$1`,
-			sessionID, gatewayConfirmedBytes, clientReportedBytes)
+		scoreArg, flagArg = score, flagged
+	}
+	if _, err := tx.Exec(
+		`UPDATE bandwidth_sessions
+		    SET status = 'finalized', ended_at = now(),
+		        gateway_confirmed_bytes = $2, client_reported_bytes = $3,
+		        ml_fraud_score = COALESCE($4, ml_fraud_score), ml_fraud_flag = COALESCE($5, ml_fraud_flag),
+		        credited_minor_units = $6
+		  WHERE session_id = $1`,
+		sessionID, gatewayConfirmedBytes, clientReportedBytes, scoreArg, flagArg, amount); err != nil {
+		return 0, err
 	}
 
 	if flagged {
 		// Graduated response: drop trust score, don't auto-ban on one flag.
-		s.db.Exec(`UPDATE nodes SET trust_score = GREATEST(0, trust_score - 15) WHERE id = $1`, nodeID)
+		if _, err := tx.Exec(`UPDATE nodes SET trust_score = GREATEST(0, trust_score - 15) WHERE id = $1`, nodeID); err != nil {
+			return 0, err
+		}
 	}
 
-	// Pay per GB — trivial demo rate, matching the in-memory version's scale.
-	const payoutPerGBMinorUnits = 40
-	gb := float64(gatewayConfirmedBytes) / (1024 * 1024 * 1024)
-	amount := int64(gb * payoutPerGBMinorUnits * 1000)
-	if amount <= 0 {
-		amount = 1
+	if amount > 0 {
+		if err := bookPair(tx, platformRevenueLeg, userLeg(userID), amount, "bandwidth_earning", sessionID); err != nil {
+			return 0, err
+		}
 	}
-
-	var userID string
-	s.db.QueryRow(`SELECT user_id FROM nodes WHERE id = $1`, nodeID).Scan(&userID)
-	if userID == "" {
-		return nil // node vanished between checks — nothing to credit
-	}
-
-	groupID := randomHex(16)
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	_, err = tx.Exec(
-		`INSERT INTO ledger_entries (entry_group_id, account_id, account_type, direction, amount_minor_units, currency, reference_type, reference_id)
-		 VALUES ($1, $2, 'user_wallet', 'credit', $3, 'NGN', 'bandwidth_earning', $4)`,
-		groupID, userID, amount, sessionID)
-	if err != nil {
-		return err
-	}
-	_, err = tx.Exec(
-		`INSERT INTO ledger_entries (entry_group_id, account_id, account_type, direction, amount_minor_units, currency, reference_type, reference_id)
-		 VALUES ($1, 'platform_revenue', 'platform_revenue', 'debit', $2, 'NGN', 'bandwidth_earning', $3)`,
-		groupID, amount, sessionID)
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+	return amount, tx.Commit()
 }
 
 func (s *Store) Balance(accountID string) int64 {
@@ -364,43 +383,70 @@ func (s *Store) Balance(accountID string) int64 {
 	return bal.Int64
 }
 
+// ReserveForPayout (legacy internal endpoint) moves funds from a user's
+// wallet into payout_clearing. The balance check and the debit happen in
+// one transaction under a per-account lock, so concurrent reservations
+// can't overdraw, and a reference can only be reserved once.
 func (s *Store) ReserveForPayout(userID string, amount int64, referenceID string) error {
-	if s.Balance(userID) < amount {
-		return fmt.Errorf("insufficient balance")
+	if amount <= 0 {
+		return errInvalidAmount
 	}
-	groupID := randomHex(16)
+	if referenceID == "" {
+		return errors.New("reference id required")
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(
-		`INSERT INTO ledger_entries (entry_group_id, account_id, account_type, direction, amount_minor_units, currency, reference_type, reference_id)
-		 VALUES ($1, $2, 'user_wallet', 'debit', $3, 'NGN', 'payout', $4)`, groupID, userID, amount, referenceID); err != nil {
+	if err := lockAccount(tx, userID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(
-		`INSERT INTO ledger_entries (entry_group_id, account_id, account_type, direction, amount_minor_units, currency, reference_type, reference_id)
-		 VALUES ($1, 'payout_clearing', 'payout_clearing', 'credit', $2, 'NGN', 'payout', $3)`, groupID, amount, referenceID); err != nil {
+	bal, err := balanceTx(tx, userID)
+	if err != nil {
+		return err
+	}
+	testHookAfterBalanceCheck()
+	if bal < amount {
+		return errInsufficientBalance
+	}
+	if err := bookPair(tx, userLeg(userID), payoutClearingLeg, amount, "payout", referenceID); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (s *Store) ReverseForPayout(userID string, amount int64, referenceID string) {
-	groupID := randomHex(16)
+// ReverseForPayout (legacy internal endpoint) returns reserved funds to the
+// user. It only succeeds if a matching reservation (same user, reference
+// and amount) exists and has not already been reversed, so it can never
+// create money.
+func (s *Store) ReverseForPayout(userID string, amount int64, referenceID string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return
+		return err
 	}
 	defer tx.Rollback()
-	tx.Exec(
-		`INSERT INTO ledger_entries (entry_group_id, account_id, account_type, direction, amount_minor_units, currency, reference_type, reference_id)
-		 VALUES ($1, $2, 'user_wallet', 'credit', $3, 'NGN', 'payout_reversal', $4)`, groupID, userID, amount, referenceID)
-	tx.Exec(
-		`INSERT INTO ledger_entries (entry_group_id, account_id, account_type, direction, amount_minor_units, currency, reference_type, reference_id)
-		 VALUES ($1, 'payout_clearing', 'payout_clearing', 'debit', $2, 'NGN', 'payout_reversal', $3)`, groupID, amount, referenceID)
-	tx.Commit()
+	if err := lockAccount(tx, userID); err != nil {
+		return err
+	}
+	var reserved int64
+	err = tx.QueryRow(
+		`SELECT amount_minor_units FROM ledger_entries
+		  WHERE reference_type = 'payout' AND reference_id = $1 AND account_id = $2 AND direction = 'debit'`,
+		referenceID, userID).Scan(&reserved)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("no reservation found for this user and reference")
+	}
+	if err != nil {
+		return err
+	}
+	if reserved != amount {
+		return fmt.Errorf("amount %d does not match the reserved amount %d", amount, reserved)
+	}
+	if err := bookPair(tx, payoutClearingLeg, userLeg(userID), amount, "payout_reversal", referenceID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) LedgerHistory(accountID string) []LedgerEntry {

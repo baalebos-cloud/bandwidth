@@ -111,13 +111,22 @@ check "fraud-shaped session scores high (>0.7)" "1" "$(echo "$FRAUD_SCORE > 0.7"
 
 echo ""
 echo "=== 9. Payout engine ==="
-check "payout without token -> 401" "401" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $PE/v1/payouts -H "Content-Type: application/json" -d '{"amount":50,"rail":"vtu","phone":"08000000000","network":"MTN"}')"
+check "payout without token -> 401" "401" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $PE/v1/payouts -H "Content-Type: application/json" -H "Idempotency-Key: suite-$RANDOM-unauth" -d '{"amount":50,"rail":"vtu","phone":"08000000000","network":"MTN"}')"
+check "payout without Idempotency-Key -> 400" "400" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $PE/v1/payouts -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" -d '{"amount":50,"rail":"vtu","phone":"08000000000","network":"MTN"}')"
+check "payout with unknown rail -> 400 (nothing reserved)" "400" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $PE/v1/payouts -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: suite-$RANDOM-rail" -d '{"amount":50,"rail":"crypto","phone":"08000000000","network":"MTN"}')"
 
 BAL_BEFORE_PAYOUT=$(curl -s -m 5 $CP/v1/wallet/$PHONE -H "Authorization: Bearer $TOKEN" | sed -n 's/.*"balance_minor_units":\([0-9]*\).*/\1/p')
 if [ "${BAL_BEFORE_PAYOUT:-0}" -ge 50 ]; then
-  PAYOUT_RESP=$(curl -s -m 8 -X POST $PE/v1/payouts -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" -d '{"amount":50,"rail":"vtu","phone":"08000000000","network":"MTN"}')
+  PAYOUT_KEY="suite-$(date +%s)-$RANDOM"
+  PAYOUT_RESP=$(curl -s -m 8 -X POST $PE/v1/payouts -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: $PAYOUT_KEY" -d '{"amount":50,"rail":"vtu","phone":"08000000000","network":"MTN"}')
   PAYOUT_STATUS=$(echo "$PAYOUT_RESP" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p')
-  check "authenticated payout completes (success or failed-with-reversal, not stuck)" "1" "$([ "$PAYOUT_STATUS" = "success" ] || [ "$PAYOUT_STATUS" = "failed" ] && echo 1 || echo 0)"
+  PAYOUT_ID=$(echo "$PAYOUT_RESP" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  check "authenticated payout reaches a settled state (success, failed-with-reversal, or needs_review; never stuck)" "1" "$(case "$PAYOUT_STATUS" in success|failed|needs_review) echo 1;; *) echo 0;; esac)"
+  BAL_AFTER_PAYOUT=$(curl -s -m 5 $CP/v1/wallet/$PHONE -H "Authorization: Bearer $TOKEN" | sed -n 's/.*"balance_minor_units":\([0-9]*\).*/\1/p')
+  REPLAY_RESP=$(curl -s -m 8 -w ' HTTP%{http_code}' -X POST $PE/v1/payouts -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: $PAYOUT_KEY" -d '{"amount":50,"rail":"vtu","phone":"08000000000","network":"MTN"}')
+  check "replaying the same Idempotency-Key returns the original payout (200, same id)" "1" "$(echo "$REPLAY_RESP" | grep -q "\"id\":\"$PAYOUT_ID\".* HTTP200" && echo 1 || echo 0)"
+  BAL_AFTER_REPLAY=$(curl -s -m 5 $CP/v1/wallet/$PHONE -H "Authorization: Bearer $TOKEN" | sed -n 's/.*"balance_minor_units":\([0-9]*\).*/\1/p')
+  check "idempotent replay does not reserve again" "$BAL_AFTER_PAYOUT" "$BAL_AFTER_REPLAY"
 else
   echo "[SKIP] payout test — insufficient balance ($BAL_BEFORE_PAYOUT) for a 50-unit payout; run section 7 first"
 fi
@@ -128,6 +137,28 @@ echo ""
 echo "=== 10. Internal service auth ==="
 check "session validate with wrong internal key -> 401" "401" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $CP/v1/sessions/validate -H "Authorization: Bearer wrong" -d '{"SessionID":"x","Token":"y"}')"
 check "ledger reserve with wrong internal key -> 401" "401" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $CP/v1/ledger/reserve -H "Authorization: Bearer wrong" -d '{"UserID":"x","Amount":1,"ReferenceID":"y"}')"
+
+echo ""
+echo "=== 11. Money correctness (needs INTERNAL_SERVICE_KEY) ==="
+if [ -n "${INTERNAL_SERVICE_KEY:-}" ]; then
+  S2_RESP=$(curl -s -m 5 -X POST $CP/v1/sessions -H "Authorization: Bearer $ENT_KEY" -d "{\"NodeID\":\"$NODE_ID\"}")
+  S2_ID=$(echo "$S2_RESP" | sed -n 's/.*"session_id":"\([^"]*\)".*/\1/p')
+  S2_TOK=$(echo "$S2_RESP" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+  V1=$(curl -s -m 5 -X POST $CP/v1/sessions/validate -H "Authorization: Bearer $INTERNAL_SERVICE_KEY" -d "{\"SessionID\":\"$S2_ID\",\"Token\":\"$S2_TOK\"}")
+  V2=$(curl -s -m 5 -X POST $CP/v1/sessions/validate -H "Authorization: Bearer $INTERNAL_SERVICE_KEY" -d "{\"SessionID\":\"$S2_ID\",\"Token\":\"$S2_TOK\"}")
+  check "a session token admits exactly one gateway connection" "true false" "$(echo "$V1" | grep -o 'true\|false') $(echo "$V2" | grep -o 'true\|false')"
+  B0=$(curl -s -m 5 $CP/v1/wallet/$PHONE -H "Authorization: Bearer $TOKEN" | sed -n 's/.*"balance_minor_units":\([0-9]*\).*/\1/p')
+  F1=$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $CP/v1/sessions/finalize -H "Authorization: Bearer $INTERNAL_SERVICE_KEY" -d "{\"SessionID\":\"$S2_ID\",\"GatewayConfirmedBytes\":1073741824,\"ClientReportedBytes\":1073741824}")
+  F2=$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $CP/v1/sessions/finalize -H "Authorization: Bearer $INTERNAL_SERVICE_KEY" -d "{\"SessionID\":\"$S2_ID\",\"GatewayConfirmedBytes\":1073741824,\"ClientReportedBytes\":1073741824}")
+  check "finalize then replayed finalize -> 200 then 409" "200 409" "$F1 $F2"
+  B1=$(curl -s -m 5 $CP/v1/wallet/$PHONE -H "Authorization: Bearer $TOKEN" | sed -n 's/.*"balance_minor_units":\([0-9]*\).*/\1/p')
+  check "a 1 GiB session is credited exactly once (40000 minor units)" "40000" "$(( ${B1:-0} - ${B0:-0} ))"
+  check "legacy reverse without a reservation is refused (no money creation)" "400" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $CP/v1/ledger/reverse -H "Authorization: Bearer $INTERNAL_SERVICE_KEY" -d "{\"UserID\":\"$PHONE\",\"Amount\":1000,\"ReferenceID\":\"never-reserved-$RANDOM\"}")"
+else
+  echo "[SKIP] money-correctness checks — export INTERNAL_SERVICE_KEY to run them"
+fi
+RECON=$(curl -s -m 10 $CP/v1/admin/reconciliation -H "Authorization: Bearer $ADMIN_API_KEY")
+check "ledger reconciliation reports no violations" "1" "$(echo "$RECON" | grep -q '^{"ok":true' && echo 1 || echo 0)"
 
 echo ""
 echo "=== SUMMARY ==="

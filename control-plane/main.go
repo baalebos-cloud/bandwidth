@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -15,8 +16,13 @@ import (
 var store *Store
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "migrate" {
-		os.Exit(runMigrateCommand(os.Args[2:]))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "migrate":
+			os.Exit(runMigrateCommand(os.Args[2:]))
+		case "reconcile":
+			os.Exit(runReconcileCommand())
+		}
 	}
 	mustValidateConfig()
 	warnDemoSecrets()
@@ -49,6 +55,7 @@ func main() {
 	mux.HandleFunc("/v1/enterprise/reject", requireAdminAuth(handleRejectEnterprise))
 	mux.HandleFunc("/v1/enterprise", requireAdminAuth(handleListEnterprise))
 	mux.HandleFunc("/v1/sessions/list", requireAdminAuth(handleListSessions))
+	mux.HandleFunc("/v1/admin/reconciliation", requireAdminAuth(handleReconciliation))
 
 	// --- Session creation: enterprise-authenticated, resolves enterprise
 	//     id from the API key itself rather than trusting a body field ---
@@ -58,7 +65,10 @@ func main() {
 	mux.HandleFunc("/v1/sessions/validate", requireInternalService(handleValidateSession)) // called by the gateway
 	mux.HandleFunc("/v1/sessions/finalize", requireInternalService(handleFinalizeSession)) // called by the gateway
 	mux.HandleFunc("/v1/ledger/reserve", requireInternalService(handleLedgerReserve))      // called by the payout engine
-	mux.HandleFunc("/v1/ledger/reverse", requireInternalService(handleLedgerReverse))      // called by the payout engine
+	mux.HandleFunc("/v1/ledger/reverse", requireInternalService(handleLedgerReverse))      // legacy; payouts now use the endpoints below
+	mux.HandleFunc("/v1/internal/payouts", requireInternalService(handleInternalListPayouts))
+	mux.HandleFunc("/v1/internal/payouts/create", requireInternalService(handleInternalCreatePayout))
+	mux.HandleFunc("/v1/internal/payouts/transition", requireInternalService(handleInternalTransitionPayout))
 
 	log.Println("control-plane listening on :8080")
 	if adminAPIKey == "" {
@@ -90,6 +100,15 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]string{"status": "ok"})
+}
+
+func handleReconciliation(w http.ResponseWriter, r *http.Request) {
+	report, err := runReconciliation(store.db)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, report)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -271,7 +290,8 @@ func handleValidateSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	valid := store.ValidateSessionToken(req.SessionID, req.Token)
+	// Validating also claims the session for this one gateway connection.
+	valid := store.ClaimSession(req.SessionID, req.Token)
 	writeJSON(w, 200, map[string]bool{"valid": valid})
 }
 
@@ -285,11 +305,19 @@ func handleFinalizeSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := store.FinalizeSession(req.SessionID, req.GatewayConfirmedBytes, req.ClientReportedBytes); err != nil {
+	credited, err := store.FinalizeSession(req.SessionID, req.GatewayConfirmedBytes, req.ClientReportedBytes)
+	switch {
+	case errors.Is(err, errUnknownSession):
 		writeJSON(w, 404, map[string]string{"error": err.Error()})
-		return
+	case errors.Is(err, errSessionAlreadyFinalized):
+		// Idempotent: a retried finalize is acknowledged, never re-credited.
+		writeJSON(w, 409, map[string]string{"status": "already_finalized"})
+	case err != nil:
+		log.Printf("finalize %s failed: %v", req.SessionID, err)
+		writeJSON(w, 500, map[string]string{"error": "finalize failed"})
+	default:
+		writeJSON(w, 200, map[string]any{"status": "finalized", "credited_minor_units": credited})
 	}
-	writeJSON(w, 200, map[string]string{"status": "finalized"})
 }
 
 // ---------------------------------------------------------------------
@@ -307,7 +335,14 @@ func handleLedgerReserve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := store.ReserveForPayout(req.UserID, req.Amount, req.ReferenceID); err != nil {
-		writeJSON(w, 402, map[string]string{"error": err.Error()}) // 402 Payment Required
+		switch {
+		case errors.Is(err, errInsufficientBalance):
+			writeJSON(w, 402, map[string]string{"error": err.Error()}) // 402 Payment Required
+		case errors.Is(err, errDuplicateBooking):
+			writeJSON(w, 409, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+		}
 		return
 	}
 	writeJSON(w, 200, map[string]string{"status": "reserved"})
@@ -323,6 +358,13 @@ func handleLedgerReverse(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	store.ReverseForPayout(req.UserID, req.Amount, req.ReferenceID)
+	if err := store.ReverseForPayout(req.UserID, req.Amount, req.ReferenceID); err != nil {
+		if errors.Is(err, errDuplicateBooking) {
+			writeJSON(w, 409, map[string]string{"error": "already reversed"})
+			return
+		}
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, 200, map[string]string{"status": "reversed"})
 }

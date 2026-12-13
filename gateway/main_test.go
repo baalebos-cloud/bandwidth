@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
@@ -34,5 +37,36 @@ func TestCountingConnCountsEveryByteRead(t *testing.T) {
 	}
 	if uint64(n) != cc.bytesRead.Load() || n != int64(len(payload)) {
 		t.Fatalf("copied %d, counted %d, sent %d", n, cc.bytesRead.Load(), len(payload))
+	}
+}
+
+func TestFinalizeRetriesTransientFailures(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) < 3 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	*controlPlaneURL = srv.URL
+	if !finalizeSessionWithControlPlane("s1", 42) || calls.Load() != 3 {
+		t.Fatalf("want success after 3 calls, got %d calls", calls.Load())
+	}
+}
+
+func TestFinalizeTreatsConflictAsDoneAndDoesNotRetry4xx(t *testing.T) {
+	for status, want := range map[int]bool{http.StatusConflict: true, http.StatusNotFound: false} {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(status)
+		}))
+		*controlPlaneURL = srv.URL
+		if got := finalizeSessionWithControlPlane("s1", 42); got != want || calls.Load() != 1 {
+			t.Errorf("status %d: got %v after %d calls, want %v after 1", status, got, calls.Load(), want)
+		}
+		srv.Close()
 	}
 }

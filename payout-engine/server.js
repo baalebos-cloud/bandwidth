@@ -1,195 +1,45 @@
 'use strict';
 /**
- * Payout engine HTTP server. Same idempotent orchestrator design as before
- * (orchestrator.js / demo.js), but now talks to the control-plane's ledger
- * over HTTP for reserve/reverse instead of keeping its own — one ledger,
- * one source of truth, which is what the corrected design always called
- * for. payout_requests themselves still live here, matching the schema's
- * intent that the payout engine owns that table.
+ * Payout engine HTTP server.
+ *
+ * Payout records and all money movement live in the control plane: one
+ * ledger, and each payout state change is booked in the same database
+ * transaction as its ledger entries (see control-plane/payouts.go). This
+ * service validates requests, orchestrates providers (lib/orchestrator.js)
+ * and runs a recovery sweep, holding no state of its own, so a restart
+ * can never strand reserved funds.
  */
 const http = require('http');
-const crypto = require('crypto');
 const { validateConfig } = require('./lib/config');
 const auth = require('./lib/auth');
+const { validatePayoutRequest } = require('./lib/validation');
+const { processPayout, resolveByRequery } = require('./lib/orchestrator');
+const { makeMockProvider } = require('./lib/mockProvider');
+const { makeControlPlaneClient } = require('./lib/controlPlane');
+const { vtpassProvider } = require('./providers/vtpass');
 
 const CONTROL_PLANE_URL = process.env.CONTROL_PLANE_URL || 'http://127.0.0.1:8080';
-const PORT = process.env.PORT || 8081;
+const PORT = Number(process.env.PORT || 8081);
 const INTERNAL_SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY || 'DEMO-ONLY-INSECURE-INTERNAL-KEY-CHANGE-ME';
 const AUTH_SECRET = process.env.AUTH_SECRET || 'DEMO-ONLY-INSECURE-SECRET-CHANGE-ME';
 const ADMIN_API_KEY = process.env.ADMIN_API_KEY || '';
+const MAX_BODY_BYTES = 16 * 1024;
+const SWEEP_INTERVAL_MS = Number(process.env.PAYOUT_SWEEP_INTERVAL_MS || 30000);
+const STALE_AFTER_MS = Number(process.env.PAYOUT_STALE_AFTER_MS || 60000);
 
-const configProblems = validateConfig(process.env);
-if (configProblems.length) {
-  console.error(`FATAL: refusing to start with APP_ENV=${JSON.stringify(process.env.APP_ENV || 'production')}:`);
-  for (const p of configProblems) console.error(`  - ${p}`);
-  console.error('Set real random values (e.g. `openssl rand -hex 32`), or set APP_ENV=dev for local demo use only.');
-  process.exit(1);
-}
+function log(...args) { console.log(new Date().toISOString(), ...args); }
 
-if (!process.env.INTERNAL_SERVICE_KEY || !process.env.AUTH_SECRET) {
-  console.log('WARNING: INTERNAL_SERVICE_KEY and/or AUTH_SECRET not set — using hardcoded demo defaults that MUST match the control-plane\'s own (also-demo) defaults. Set both before deploying beyond localhost.');
-}
-
-const payoutRequests = new Map(); // == payout_requests table
-const idempotencyLocks = new Set();
-
-function controlPlaneCall(path, body) {
-  return new Promise((resolve, reject) => {
-    const data = JSON.stringify(body);
-    const url = new URL(CONTROL_PLANE_URL + path);
-    const req = http.request(
-      { hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST',
-        headers: {
-          'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data),
-          'Authorization': `Bearer ${INTERNAL_SERVICE_KEY}`, // authenticates THIS SERVICE to the control plane
-        } },
-      (res) => {
-        let chunks = '';
-        res.on('data', (c) => (chunks += c));
-        res.on('end', () => {
-          try { resolve({ status: res.statusCode, body: JSON.parse(chunks || '{}') }); }
-          catch (e) { resolve({ status: res.statusCode, body: {} }); }
-        });
-      }
-    );
-    req.on('error', reject);
-    req.write(data);
-    req.end();
-  });
-}
-
-function controlPlaneGet(path) {
-  return new Promise((resolve, reject) => {
-    const url = new URL(CONTROL_PLANE_URL + path);
-    http.get({ hostname: url.hostname, port: url.port, path: url.pathname + url.search }, (res) => {
-      let chunks = '';
-      res.on('data', (c) => (chunks += c));
-      res.on('end', () => {
-        try { resolve({ status: res.statusCode, body: JSON.parse(chunks || '{}') }); }
-        catch (e) { resolve({ status: res.statusCode, body: {} }); }
-      });
-    }).on('error', reject);
-  });
-}
-
-// ---------------------------------------------------------------------
-// Verifies the SAME user tokens the control plane issues (via
-// /v1/auth/verify-otp), independently, using the shared AUTH_SECRET —
-// this service doesn't need to call back to the control plane just to
-// know who's asking, matching normal microservice practice.
-// ---------------------------------------------------------------------
-function verifyUserToken(token) {
-  return auth.verifyUserToken(token, AUTH_SECRET);
-}
-
-// ---------------------------------------------------------------------
-// Mock providers — same three failure modes as the standalone demo:
-// clean success, definitive rejection, ambiguous timeout.
-// ---------------------------------------------------------------------
-function makeMockProvider(name, { failureRate = 0, ambiguousRate = 0 } = {}) {
-  const completedTransactions = new Map();
+function buildRails() {
+  const useRealVTpass = !!(process.env.VTPASS_API_KEY && process.env.VTPASS_SECRET_KEY);
+  log(useRealVTpass
+    ? `VTPASS_API_KEY set: 'vtu' rail uses the REAL VTpass API (${process.env.VTPASS_ENV === 'live' ? 'LIVE' : 'sandbox'})`
+    : "No VTPASS_API_KEY set: 'vtu' rail uses the mock provider.");
   return {
-    name,
-    async send(payout) {
-      if (completedTransactions.has(payout.idempotencyKey)) return completedTransactions.get(payout.idempotencyKey);
-      const roll = Math.random();
-      if (roll < ambiguousRate) {
-        const outcome = { status: 'success', providerReference: `${name}-${crypto.randomUUID()}` };
-        completedTransactions.set(payout.idempotencyKey, outcome);
-        const err = new Error('ETIMEDOUT'); err.code = 'TIMEOUT'; throw err;
-      }
-      if (roll < ambiguousRate + failureRate) {
-        const err = new Error(`${name} rejected the request (invalid destination)`); err.code = 'REJECTED'; throw err;
-      }
-      const outcome = { status: 'success', providerReference: `${name}-${crypto.randomUUID()}` };
-      completedTransactions.set(payout.idempotencyKey, outcome);
-      return outcome;
-    },
-    async queryStatus(idempotencyKey) {
-      const outcome = completedTransactions.get(idempotencyKey);
-      return outcome ? outcome.status : 'not_found';
+    vtu: {
+      primary: useRealVTpass ? vtpassProvider : makeMockProvider('vtu_reseller_existing', { ambiguousRate: 0.35 }),
+      secondary: makeMockProvider('vtu_aggregator_backup', { failureRate: 0.1 }),
     },
   };
-}
-
-// Named after the user's actual existing VTU reseller integration —
-// modeled as moderately flaky to exercise the requery path realistically.
-// Set VTPASS_API_KEY + VTPASS_SECRET_KEY to route real payouts through the
-// actual VTpass API instead of the mock — see providers/vtpass.js.
-const { vtpassProvider } = require('./providers/vtpass');
-
-const useRealVTpass = !!(process.env.VTPASS_API_KEY && process.env.VTPASS_SECRET_KEY);
-
-const rails = {
-  vtu: {
-    primary: useRealVTpass ? vtpassProvider : makeMockProvider('vtu_reseller_existing', { ambiguousRate: 0.35 }),
-    secondary: makeMockProvider('vtu_aggregator_backup', { failureRate: 0.1 }),
-  },
-};
-console.log(useRealVTpass
-  ? `VTPASS_API_KEY set — routing 'vtu' rail through the REAL VTpass API (${process.env.VTPASS_ENV === 'live' ? 'LIVE' : 'sandbox'})`
-  : `No VTPASS_API_KEY set — 'vtu' rail uses the mock provider. Set VTPASS_API_KEY/VTPASS_SECRET_KEY to go live.`);
-
-async function callProviderWithRequery(provider, payout) {
-  try {
-    return await provider.send(payout);
-  } catch (err) {
-    if (err.code === 'TIMEOUT') {
-      // Use the provider's OWN reference for requery when it gave one
-      // (VTpass's request_id is not the same string as our internal
-      // idempotencyKey) — falling back to idempotencyKey for providers
-      // that key their own dedupe off what we sent them, like the mocks.
-      const requeryRef = err.vtpassRequestId || payout.idempotencyKey;
-      const status = await provider.queryStatus(requeryRef);
-      if (status === 'success') return { status: 'success', providerReference: `${provider.name}-recovered-${requeryRef}` };
-      if (status === 'not_found' || status === 'failed') throw err;
-      throw new Error('ambiguous_provider_state'); // e.g. VTpass says "pending" — do not retry or refund yet
-    }
-    throw err;
-  }
-}
-
-async function processPayout(payout) {
-  if (idempotencyLocks.has(payout.idempotencyKey)) return;
-  idempotencyLocks.add(payout.idempotencyKey);
-  payout.status = 'submitted';
-  const { primary, secondary } = rails[payout.rail];
-
-  try {
-    const result = await callProviderWithRequery(primary, payout);
-    payout.status = 'success'; payout.provider = primary.name; payout.providerReference = result.providerReference;
-  } catch (primaryErr) {
-    try {
-      const result = await callProviderWithRequery(secondary, payout);
-      payout.status = 'success'; payout.provider = secondary.name; payout.providerReference = result.providerReference;
-    } catch (secondaryErr) {
-      await controlPlaneCall('/v1/ledger/reverse', { UserID: payout.userId, Amount: payout.amount, ReferenceID: payout.id });
-      payout.status = 'failed'; payout.failureReason = secondaryErr.message;
-    }
-  } finally {
-    idempotencyLocks.delete(payout.idempotencyKey);
-  }
-}
-
-// ---------------------------------------------------------------------
-// HTTP API
-// ---------------------------------------------------------------------
-function withCORS(handler) {
-  return (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-    if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
-    handler(req, res);
-  };
-}
-
-function readBody(req) {
-  return new Promise((resolve) => {
-    let data = '';
-    req.on('data', (c) => (data += c));
-    req.on('end', () => { try { resolve(JSON.parse(data || '{}')); } catch { resolve({}); } });
-  });
 }
 
 function sendJSON(res, status, body) {
@@ -197,87 +47,172 @@ function sendJSON(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-async function handleRequest(req, res) {
-  const url = new URL(req.url, `http://localhost:${PORT}`);
-
-  if (req.method === 'GET' && url.pathname === '/healthz') {
-    return sendJSON(res, 200, { status: 'ok' });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/v1/payouts') {
-    const authHeader = req.headers['authorization'] || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
-    const authedUserId = verifyUserToken(token);
-    if (!authedUserId) return sendJSON(res, 401, { error: 'missing or invalid bearer token' });
-
-    const body = await readBody(req);
-    const { amount, rail, phone, network } = body;
-    // userId comes from the verified token now, never from the request
-    // body — a caller can no longer trigger a payout for someone else's
-    // wallet just by naming their user id.
-    const userId = authedUserId;
-    if (!amount || !rail) return sendJSON(res, 400, { error: 'amount, rail required' });
-
-    const id = crypto.randomUUID();
-    const idempotencyKey = crypto.randomUUID();
-
-    let reserve;
-    try {
-      reserve = await controlPlaneCall('/v1/ledger/reserve', { UserID: userId, Amount: amount, ReferenceID: id });
-    } catch (err) {
-      // Control plane unreachable — fail the request cleanly. No funds were
-      // ever reserved, so there's nothing to roll back. A crashed payout
-      // process is worse than a rejected request.
-      return sendJSON(res, 503, { error: 'control plane unreachable: ' + err.message });
-    }
-    if (reserve.status !== 200) return sendJSON(res, 402, { error: reserve.body.error || 'insufficient balance' });
-
-    const payout = { id, userId, amount, rail, phone, network, idempotencyKey, status: 'reserved', createdAt: new Date().toISOString() };
-    payoutRequests.set(id, payout);
-
-    await processPayout(payout);
-    return sendJSON(res, 201, payout);
-  }
-
-  if (req.method === 'GET' && url.pathname === '/v1/payouts') {
-    const userId = url.searchParams.get('userId');
-    if (userId) {
-      // Self-service view: the caller must be that same authenticated user.
-      const authHeader = req.headers['authorization'] || '';
-      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
-      const authedUserId = verifyUserToken(token);
-      if (!authedUserId || authedUserId !== userId) {
-        return sendJSON(res, 403, { error: 'cannot view another user\'s payouts' });
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_BODY_BYTES * 64) { req.destroy(); return; } // abusive: drop the connection
+      if (size <= MAX_BODY_BYTES) chunks.push(c); // past the limit: drain, then answer 413
+    });
+    req.on('end', () => {
+      if (size > MAX_BODY_BYTES) {
+        reject(Object.assign(new Error('request body too large'), { status: 413 }));
+        return;
       }
-    } else {
-      // Unfiltered list: admin-only (this is the ops reconciliation view).
-      const authHeader = req.headers['authorization'] || '';
-      const key = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
-      if (!ADMIN_API_KEY || key !== ADMIN_API_KEY) {
-        return sendJSON(res, 401, { error: 'admin key required for the unfiltered payout list' });
-      }
-    }
-    let list = [...payoutRequests.values()];
-    if (userId) list = list.filter((p) => p.userId === userId);
-    list.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-    return sendJSON(res, 200, list);
-  }
-
-  if (req.method === 'GET' && url.pathname === '/v1/wallet-passthrough') {
-    // convenience passthrough so the wallet dashboard only needs one API base
-    const userId = url.searchParams.get('userId');
-    const result = await controlPlaneGet(`/v1/wallet/${userId}`);
-    return sendJSON(res, result.status, result.body);
-  }
-
-  sendJSON(res, 404, { error: 'not found' });
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
+      catch (e) { reject(Object.assign(new Error('invalid JSON body'), { status: 400 })); }
+    });
+    req.on('error', reject);
+  });
 }
 
-const server = http.createServer(withCORS((req, res) => {
-  handleRequest(req, res).catch((err) => {
-    console.error('unhandled error in request handler:', err.message);
-    if (!res.headersSent) sendJSON(res, 502, { error: 'internal error: ' + err.message });
-  });
-}));
+/** Public shape of a payout: what the wallet and admin console render. */
+function present(p) {
+  return {
+    id: p.id, userId: p.userId, amount: p.amount, rail: p.rail, phone: p.phone, network: p.network,
+    status: p.status, provider: p.provider, providerReference: p.providerReference,
+    failureReason: p.failureReason, createdAt: p.createdAt, updatedAt: p.updatedAt,
+  };
+}
 
-server.listen(PORT, () => console.log(`payout-engine listening on :${PORT}, control-plane at ${CONTROL_PLANE_URL}`));
+function createApp({ cp, rails }) {
+  const railNames = Object.keys(rails);
+  const inFlight = new Set(); // payout ids being processed by THIS process
+
+  async function drive(payout) {
+    if (inFlight.has(payout.id)) return payout;
+    inFlight.add(payout.id);
+    try {
+      return await processPayout(cp, rails, payout, log);
+    } catch (err) {
+      if (err.code === 'CONFLICT') return err.payout || payout; // another worker moved it on
+      log(`payout ${payout.id} processing error (left for the recovery sweep): ${err.message}`);
+      return payout;
+    } finally {
+      inFlight.delete(payout.id);
+    }
+  }
+
+  async function handleCreate(req, res) {
+    const userId = auth.verifyUserToken(auth.bearerToken(req), AUTH_SECRET);
+    if (!userId) return sendJSON(res, 401, { error: 'missing or invalid bearer token' });
+
+    const body = await readBody(req);
+    const { value, error } = validatePayoutRequest(body, req.headers['idempotency-key'], railNames);
+    if (error) return sendJSON(res, 400, { error });
+
+    let created;
+    try {
+      // userId comes from the verified token, never from the request body.
+      created = await cp.createPayout({
+        UserID: userId, IdempotencyKey: value.idempotencyKey, Amount: value.amount,
+        Rail: value.rail, Phone: value.phone, Network: value.network,
+      });
+    } catch (err) {
+      return sendJSON(res, 503, { error: 'control plane unreachable' }); // nothing was reserved
+    }
+    if (created.status === 402) return sendJSON(res, 402, { error: created.body.error || 'insufficient balance' });
+    if (created.status === 409) return sendJSON(res, 409, { error: created.body.error });
+    if (created.status !== 201 && created.status !== 200) {
+      return sendJSON(res, 502, { error: created.body.error || 'could not create payout' });
+    }
+
+    const payout = created.body;
+    if (created.status === 200) {
+      // Idempotent replay: report the existing payout, don't pay again.
+      return sendJSON(res, 200, present(payout));
+    }
+    const final = await drive(payout);
+    return sendJSON(res, 201, present(final));
+  }
+
+  async function handleList(req, res, url) {
+    const filterUserId = url.searchParams.get('userId');
+    const token = auth.bearerToken(req);
+    if (filterUserId) {
+      const authedUserId = auth.verifyUserToken(token, AUTH_SECRET);
+      if (!authedUserId || authedUserId !== filterUserId) {
+        return sendJSON(res, 403, { error: "cannot view another user's payouts" });
+      }
+    } else if (!ADMIN_API_KEY || !auth.timingSafeEqualStr(token, ADMIN_API_KEY)) {
+      return sendJSON(res, 401, { error: 'admin key required for the unfiltered payout list' });
+    }
+    try {
+      const list = await cp.listPayouts({ userId: filterUserId || '' });
+      return sendJSON(res, 200, list.map(present));
+    } catch (err) {
+      return sendJSON(res, 503, { error: 'control plane unreachable' });
+    }
+  }
+
+  async function handleRequest(req, res) {
+    const url = new URL(req.url, 'http://localhost');
+    if (req.method === 'GET' && url.pathname === '/healthz') return sendJSON(res, 200, { status: 'ok' });
+    if (req.method === 'POST' && url.pathname === '/v1/payouts') return handleCreate(req, res);
+    if (req.method === 'GET' && url.pathname === '/v1/payouts') return handleList(req, res, url);
+    return sendJSON(res, 404, { error: 'not found' });
+  }
+
+  /**
+   * Recovery sweep: payouts left 'reserved' (crash before submit) are
+   * driven again; 'submitted' (crash mid-call) and 'needs_review'
+   * (ambiguous provider answer) are re-queried and resolved only on a
+   * definitive answer.
+   */
+  async function sweep() {
+    let list;
+    try {
+      list = await cp.listPayouts({ statuses: ['reserved', 'submitted', 'needs_review'] });
+    } catch (err) {
+      log(`recovery sweep skipped: ${err.message}`);
+      return;
+    }
+    const now = Date.now();
+    for (const p of list) {
+      const age = now - new Date(p.updatedAt || p.createdAt).getTime();
+      if (inFlight.has(p.id) || age < STALE_AFTER_MS) continue;
+      try {
+        if (p.status === 'reserved') await drive(p);
+        else await resolveByRequery(cp, rails, p, log);
+      } catch (err) {
+        if (err.code !== 'CONFLICT') log(`recovery sweep: payout ${p.id}: ${err.message}`);
+      }
+    }
+  }
+
+  const server = http.createServer((req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key');
+    if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+    handleRequest(req, res).catch((err) => {
+      // One failed request must never take the process down.
+      const status = err.status || 500;
+      if (status >= 500) log('unhandled error in request handler:', err.message);
+      if (!res.headersSent) sendJSON(res, status, { error: status >= 500 ? 'internal error' : err.message });
+    });
+  });
+
+  return { server, sweep };
+}
+
+if (require.main === module) {
+  const configProblems = validateConfig(process.env);
+  if (configProblems.length) {
+    console.error(`FATAL: refusing to start with APP_ENV=${JSON.stringify(process.env.APP_ENV || 'production')}:`);
+    for (const p of configProblems) console.error(`  - ${p}`);
+    console.error('Set real random values (e.g. `openssl rand -hex 32`), or set APP_ENV=dev for local demo use only.');
+    process.exit(1);
+  }
+  if (!process.env.INTERNAL_SERVICE_KEY || !process.env.AUTH_SECRET) {
+    log('WARNING: INTERNAL_SERVICE_KEY and/or AUTH_SECRET not set: using hardcoded DEMO-ONLY-INSECURE defaults (APP_ENV=dev only).');
+  }
+  const cp = makeControlPlaneClient(CONTROL_PLANE_URL, INTERNAL_SERVICE_KEY);
+  const { server, sweep } = createApp({ cp, rails: buildRails() });
+  server.listen(PORT, () => log(`payout-engine listening on :${PORT}, control-plane at ${CONTROL_PLANE_URL}`));
+  setInterval(sweep, SWEEP_INTERVAL_MS).unref();
+}
+
+module.exports = { createApp };
