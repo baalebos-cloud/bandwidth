@@ -43,8 +43,8 @@ than assumed from prior sessions:
 
 | Suite | Result |
 |---|---|
-| Backend (`scripts/backend-test.sh`) — 30 assertions | **30/30 passed** |
-| Frontend real-browser tests (`frontend/tests/ui-test.js`) — 20 assertions | **20/20 passed**, zero console/page errors |
+| Backend (`scripts/backend-test.sh`) — 52 assertions (30 original + Phase 1 money checks + Phase 2 security checks) | **52/52 passed** on the compose stack |
+| Frontend real-browser tests (`frontend/tests/ui-test.js`) — 21 assertions (incl. a stored-XSS probe) | **21/21 passed**, zero console/page errors |
 | WireGuard standalone tunnel | Fresh keys, fresh interfaces, real encrypted ICMP traffic, 0% packet loss |
 | VTpass adapter | Fails cleanly (not silently) with no credentials configured; rejects an unsupported network before attempting any network call |
 | Fraud model | Retrains reproducibly (fixed seed) to the same 0.9991 ROC-AUC |
@@ -177,13 +177,31 @@ logic in isolation):
   listings for the admin console) — not just the backend in isolation.
 
 **Reference-build-only bypass, disclosed rather than hidden**: no SMS
-provider is wired up (same honest gap as the untested VTpass credentials
-elsewhere in this project), so `POST /v1/auth/request-otp` returns the
-code directly in its response instead of sending it by SMS
-(`code_for_demo_only` field). Every frontend surfaces this as an
-on-screen note rather than silently depending on it. **A production build
-removes this field from the response entirely** and sends the code via a
-real SMS API.
+provider is wired up yet (Twilio is planned for Phase 3), so in
+`APP_ENV=dev` only, `POST /v1/auth/request-otp` returns the code directly
+in its response (`code_for_demo_only` field) and logs it. Every frontend
+surfaces this as an on-screen note rather than silently depending on it.
+**In any other `APP_ENV` the field is never returned and the code is never
+logged**, which means nobody can log in outside dev until SMS delivery
+exists. That is deliberate.
+
+## Security hardening (Phase 2)
+
+| Area | What changed | Verified by |
+|---|---|---|
+| Stored XSS in the admin console | All three frontends escape every server value (`esc()`), scripts moved to `app.js` files with no inline handlers, and a strict CSP (`script-src 'self'`) plus nosniff / `X-Frame-Options: DENY` / `Referrer-Policy` from nginx. Admin and enterprise keys live in `sessionStorage`, not `localStorage`. | UI suite: a company name of `<img src=x onerror=...>` renders as text and never executes |
+| Enterprise API keys | Stored only as SHA-256 hashes plus a display prefix (migration 000003 hashes existing keys in place, so issued keys keep working). The key is returned once, at sign-up; whoami and the admin list show only `APIKeyPrefix`. | Backend suite + DB integration test |
+| OTP abuse | Codes are HMAC-keyed with `AUTH_SECRET` (a leaked table can't be reversed offline). Per phone: 60 s cooldown, 5 codes/hour, 10 failed attempts/hour across all codes. Per IP: 30 codes/hour. All answer 429 with `Retry-After`. Phones are normalised to E.164 (`0803…` and `+234803…` are one login). Code consumption is atomic. | Backend suite (6th request → 429) + DB integration tests |
+| User tokens | Claims now include `iss`, `aud`, `sub`, `jti`, `orig_iat`; TTL 12 h (`USER_TOKEN_TTL`). `POST /v1/auth/refresh` rotates a token (old one revoked) up to `USER_MAX_SESSION_AGE` (30 days) after login. `POST /v1/auth/logout` and `/v1/auth/logout-all` revoke server-side. The payout engine checks `iss`/`aud` locally and asks the control plane (`/v1/internal/auth/introspect`) before any payout action, failing closed. | Backend suite (refresh, logout honoured by both services) + Node tests |
+| Enterprise sign-up | Name/use-case validated (400), 10 sign-ups per IP per hour. | Backend suite + DB integration test |
+| HTTP surface | Method-specific routes (405 on the wrong method), 64 KiB body limit, server read/write/idle timeouts, panic recovery, `Cache-Control: no-store`, and a CORS allowlist (`CORS_ALLOWED_ORIGINS`, default: the three local frontends) instead of `*`. | Go unit tests + backend suite |
+| Fraud service | `/score` requires the internal service key (constant-time compare), validates input (400), caps body size, and refuses to start outside dev without a strong key. Scoring stays fail-open for finalization. | pytest + backend suite |
+| Gateway | 10 s handshake deadline, 60 s idle timeout, per-session byte cap (`GATEWAY_MAX_SESSION_BYTES`, 10 GiB, bytes past the cap are never read or credited), handshake field size limit, and a connection cap (`GATEWAY_MAX_CONNS`). | Go unit tests |
+
+Still open and deliberately left for Phase 3: user ids are still phone
+numbers (opaque `usr_…` ids are planned), and the gateway is still a byte
+sink, so the earnings model can be farmed until the real relay data path
+exists.
 
 **Demo secrets, disclosed rather than hidden**: `ADMIN_API_KEY`,
 `INTERNAL_SERVICE_KEY`, and `AUTH_SECRET` all fall back to hardcoded
@@ -204,7 +222,7 @@ client) and Node 20+ (for the browser suite).
 make env certs   # generate .env (random secrets, APP_ENV=dev) and the demo TLS cert
 make up          # build all images, run migrations, start everything, wait for healthchecks
 make test-unit   # Go/Node/Python unit tests (no stack needed)
-make test-e2e    # backend suite (30 assertions) + browser suite (20 assertions)
+make test-e2e    # backend suite (52 assertions) + browser suite (21 assertions)
 make schema-check
 make down        # or `make clean` to also drop the database volume
 ```
@@ -499,15 +517,11 @@ or "the right API calls return the right JSON."
   careful offline code review substitutes for.
 - **VTpass adapter is untested against the live/sandbox API** — no
   credentials available here.
-- **No rate limiting on the OTP endpoints** — `request-otp` can be
-  called repeatedly for the same number with no cooldown, which is both
-  an abuse vector (spamming a real phone once SMS is wired up) and a
-  brute-force surface on `verify-otp` beyond the existing 5-attempt cap
-  per code. Worth closing before this is reachable outside localhost.
-- **No token revocation** — a user token is valid for 30 days from
-  issuance with no server-side way to invalidate one early (e.g., on
-  "sign out everywhere" or a suspected compromise). Fine for a demo,
-  a real gap for production.
+- **No SMS delivery** — outside `APP_ENV=dev` login is impossible until
+  Twilio is wired in (Phase 3).
+- **The gateway is a byte sink** — it counts bytes the node sends rather
+  than relaying real enterprise traffic, so earnings can be farmed. The
+  real relay data path is Phase 3.
 - No production security hardening (OS-level sandboxing, private-IP
   egress blocking, domain/IP threat-intel filtering beyond the ML fraud
   score) — specified in `docs/bandwidth-monetization-blueprint.md` §2,
@@ -522,8 +536,8 @@ or "the right API calls return the right JSON."
 1. Update the Android and iOS clients for the new auth flow (OTP login,
    enterprise-keyed sessions) — they're the one piece of client code not
    yet consistent with how the Rust client and web frontends now work.
-2. Add OTP rate limiting and token revocation — the two auth gaps most
-   worth closing next, per the list above.
+2. Phase 3: the real relay data path (multiplexed TLS tunnel), Twilio
+   SMS and opaque user ids, per the Phase 3 design doc.
 3. Get real VTpass sandbox credentials and verify `payout-engine/providers/vtpass.js`
    against the actual API before considering VTU wiring done, not just code-complete.
 4. Decide whether to invest in wiring WireGuard into the real transport now

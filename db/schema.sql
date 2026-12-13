@@ -1,4 +1,4 @@
--- Bandwidth Monetization Platform — Core Schema (v3)
+-- Bandwidth Monetization Platform — Core Schema (v4)
 -- Append-only ledger. No mutable balance columns anywhere.
 --
 -- This file is a readable SNAPSHOT of the full current schema. Changes are
@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS users (
     kyc_status VARCHAR(20) NOT NULL DEFAULT 'unverified',
     preferred_payout_rail VARCHAR(20) NOT NULL DEFAULT 'vtu', -- vtu, mpesa, pix, stripe, bank
     status VARCHAR(20) NOT NULL DEFAULT 'active',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    tokens_valid_after TIMESTAMPTZ -- "sign out everywhere": tokens issued before this are revoked
 );
 
 CREATE TABLE IF NOT EXISTS nodes (
@@ -42,9 +43,13 @@ CREATE TABLE IF NOT EXISTS enterprise_clients (
     tier VARCHAR(20) NOT NULL DEFAULT 'trial',
     rate_limit_gb_daily INTEGER NOT NULL DEFAULT 5,
     rejection_reason TEXT,
-    api_key VARCHAR(64), -- demo: stored plain for local dev visibility; production should store api_key_hash only
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    api_key_hash VARCHAR(64),   -- SHA-256 hex of the API key; the key itself is never stored
+    api_key_prefix VARCHAR(16), -- first characters of the key, for display only
+    registered_ip VARCHAR(64)   -- sign-up rate limiting
 );
+CREATE UNIQUE INDEX IF NOT EXISTS uq_enterprise_api_key_hash ON enterprise_clients (api_key_hash);
+CREATE INDEX IF NOT EXISTS idx_enterprise_registered_ip ON enterprise_clients (registered_ip, created_at);
 
 -- Append-only double-entry ledger. Spendable balance is always derived
 -- (SUM(credit) - SUM(debit) per account_id) — never write a balance directly.
@@ -143,6 +148,17 @@ CREATE TABLE IF NOT EXISTS otp_requests (
     expires_at TIMESTAMPTZ NOT NULL,
     consumed_at TIMESTAMPTZ,
     attempt_count INTEGER NOT NULL DEFAULT 0,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    request_ip VARCHAR(64) -- per-IP rate limiting
 );
 CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_requests(phone_number, created_at);
+CREATE INDEX IF NOT EXISTS idx_otp_ip ON otp_requests (request_ip, created_at);
+
+-- Logged-out user tokens (by jti), kept until the token would have expired.
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+    jti VARCHAR(64) PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expiry ON revoked_tokens (expires_at);

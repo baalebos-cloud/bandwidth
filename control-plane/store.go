@@ -46,8 +46,11 @@ type EnterpriseClient struct {
 	DeclaredUseCase string
 	RateLimitGBDay  int
 	RejectionReason string
-	APIKey          string
-	CreatedAt       time.Time
+	// APIKey is only ever populated in the registration response: the
+	// database keeps a SHA-256 hash, so the key cannot be shown again.
+	APIKey       string `json:",omitempty"`
+	APIKeyPrefix string
+	CreatedAt    time.Time
 }
 
 type BandwidthSession struct {
@@ -111,10 +114,12 @@ func randomHex(n int) string {
 }
 
 // RegisterNode creates the user row if it doesn't exist yet, then the node.
-func (s *Store) RegisterNode(userID, deviceFP string) *Node {
-	s.db.Exec(
+func (s *Store) RegisterNode(userID, deviceFP string) (*Node, error) {
+	if _, err := s.db.Exec(
 		`INSERT INTO users (id, country_code, status) VALUES ($1, 'NGA', 'active')
-		 ON CONFLICT (id) DO NOTHING`, userID)
+		 ON CONFLICT (id) DO NOTHING`, userID); err != nil {
+		return nil, fmt.Errorf("register node: %w", err)
+	}
 
 	n := &Node{UserID: userID, DeviceFP: deviceFP, TrustScore: 50.0, Status: "pending_verification"}
 	row := s.db.QueryRow(
@@ -124,23 +129,9 @@ func (s *Store) RegisterNode(userID, deviceFP string) *Node {
 		 RETURNING id, created_at`,
 		userID, deviceFP)
 	if err := row.Scan(&n.ID, &n.CreatedAt); err != nil {
-		panic(fmt.Sprintf("RegisterNode insert failed: %v", err))
+		return nil, fmt.Errorf("register node: %w", err)
 	}
-	return n
-}
-
-func (s *Store) RegisterEnterpriseClient(name, useCase string) *EnterpriseClient {
-	c := &EnterpriseClient{CompanyName: name, DeclaredUseCase: useCase, KYBStatus: "pending", RateLimitGBDay: 5}
-	c.APIKey = "sk_test_" + randomHex(16)
-	row := s.db.QueryRow(
-		`INSERT INTO enterprise_clients (company_name, kyb_status, declared_use_case, rate_limit_gb_daily, api_key)
-		 VALUES ($1, 'pending', $2, 5, $3)
-		 RETURNING id, created_at`,
-		name, useCase, c.APIKey)
-	if err := row.Scan(&c.ID, &c.CreatedAt); err != nil {
-		panic(fmt.Sprintf("RegisterEnterpriseClient insert failed: %v", err))
-	}
-	return c
+	return n, nil
 }
 
 func (s *Store) ApproveEnterpriseClient(id string) error {
@@ -179,31 +170,6 @@ func (s *Store) ListNodes() []*Node {
 		}
 	}
 	return out
-}
-
-func (s *Store) ListEnterpriseClients() []*EnterpriseClient {
-	rows, err := s.db.Query(`SELECT id, company_name, kyb_status, declared_use_case, rate_limit_gb_daily, COALESCE(rejection_reason,''), COALESCE(api_key,''), created_at FROM enterprise_clients ORDER BY created_at DESC`)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	var out []*EnterpriseClient
-	for rows.Next() {
-		c := &EnterpriseClient{}
-		if err := rows.Scan(&c.ID, &c.CompanyName, &c.KYBStatus, &c.DeclaredUseCase, &c.RateLimitGBDay, &c.RejectionReason, &c.APIKey, &c.CreatedAt); err == nil {
-			out = append(out, c)
-		}
-	}
-	return out
-}
-
-func (s *Store) GetEnterpriseClient(id string) (*EnterpriseClient, bool) {
-	c := &EnterpriseClient{ID: id}
-	row := s.db.QueryRow(`SELECT company_name, kyb_status, declared_use_case, rate_limit_gb_daily, COALESCE(rejection_reason,''), COALESCE(api_key,''), created_at FROM enterprise_clients WHERE id = $1`, id)
-	if err := row.Scan(&c.CompanyName, &c.KYBStatus, &c.DeclaredUseCase, &c.RateLimitGBDay, &c.RejectionReason, &c.APIKey, &c.CreatedAt); err != nil {
-		return nil, false
-	}
-	return c, true
 }
 
 func (s *Store) ListSessions() []*BandwidthSession {
@@ -470,69 +436,4 @@ func (s *Store) LedgerHistory(accountID string) []LedgerEntry {
 func hashToken(s string) string {
 	h := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(h[:])
-}
-
-// ---------------------------------------------------------------------
-// Auth-related store methods
-// ---------------------------------------------------------------------
-
-// EnterpriseIDForAPIKey resolves an API key to its owning enterprise
-// client id — the enforcement point that replaces trusting a caller-
-// supplied EnterpriseClientID in a request body.
-func (s *Store) EnterpriseIDForAPIKey(apiKey string) (string, bool) {
-	var id string
-	row := s.db.QueryRow(`SELECT id FROM enterprise_clients WHERE api_key = $1`, apiKey)
-	if err := row.Scan(&id); err != nil {
-		return "", false
-	}
-	return id, true
-}
-
-// CreateOTP issues a one-time code for a phone number. Returns the plain
-// code ONLY because this reference build has no real SMS provider wired
-// up (see the same honest pattern used for VTpass credentials elsewhere
-// in this project) — a production build sends this via an SMS API and
-// never returns or logs the plain code in the HTTP response at all.
-func (s *Store) CreateOTP(phone string) (string, error) {
-	code := generateOTPCode()
-	_, err := s.db.Exec(
-		`INSERT INTO otp_requests (phone_number, code_hash, expires_at) VALUES ($1, $2, now() + interval '5 minutes')`,
-		phone, hashOTP(phone, code))
-	if err != nil {
-		return "", err
-	}
-	return code, nil
-}
-
-// VerifyOTP checks the most recent unconsumed code for a phone number,
-// enforces a small attempt cap per code to blunt brute-forcing a 6-digit
-// space over its 5-minute window, and on success creates the user (if
-// new) and consumes the code so it can't be replayed.
-func (s *Store) VerifyOTP(phone, code string) (string, error) {
-	var id int64
-	var codeHash string
-	var attempts int
-	row := s.db.QueryRow(
-		`SELECT id, code_hash, attempt_count FROM otp_requests
-		 WHERE phone_number = $1 AND consumed_at IS NULL AND expires_at > now()
-		 ORDER BY created_at DESC LIMIT 1`, phone)
-	if err := row.Scan(&id, &codeHash, &attempts); err != nil {
-		return "", fmt.Errorf("no active code for this number — request a new one")
-	}
-	if attempts >= 5 {
-		return "", fmt.Errorf("too many attempts — request a new code")
-	}
-	if codeHash != hashOTP(phone, code) {
-		s.db.Exec(`UPDATE otp_requests SET attempt_count = attempt_count + 1 WHERE id = $1`, id)
-		return "", fmt.Errorf("incorrect code")
-	}
-	s.db.Exec(`UPDATE otp_requests SET consumed_at = now() WHERE id = $1`, id)
-
-	// The user's id IS their phone number — consistent with how UserID
-	// has been treated as an opaque caller-chosen key everywhere else in
-	// this project, and it's a natural fit for a phone-based login.
-	s.db.Exec(
-		`INSERT INTO users (id, phone_number, country_code, status) VALUES ($1, $1, 'NGA', 'active')
-		 ON CONFLICT (id) DO NOTHING`, phone)
-	return phone, nil
 }

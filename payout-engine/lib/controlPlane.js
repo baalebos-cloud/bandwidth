@@ -52,6 +52,12 @@ function makeControlPlaneClient(baseUrl, internalKey, { timeoutMs = 10000 } = {}
       if (r.status === 409) throw new TransitionConflict(r.body.payout);
       throw new Error(`transition ${input.From}->${input.To} failed: ${r.status} ${r.body.error || ''}`);
     },
+    /** Asks the control plane whether a user token is still active (not logged out). */
+    async introspect(token) {
+      const r = await request('POST', '/v1/internal/auth/introspect', { Token: token });
+      if (r.status !== 200) throw new Error(`introspect failed: ${r.status}`);
+      return r.body;
+    },
     async listPayouts({ userId = '', statuses = [] } = {}) {
       const q = new URLSearchParams();
       if (userId) q.set('user_id', userId);

@@ -23,6 +23,15 @@ async function withPage(browser, testFn) {
 (async () => {
   const browser = await chromium.launch();
 
+  // Stored-XSS probe: an enterprise signs up with markup as its company
+  // name. The admin console must render it as text (and CSP would block
+  // it anyway), so window.__xss must stay undefined.
+  const XSS_NAME = `<img src=x onerror="window.__xss=1">XSS-probe-${Date.now()}`;
+  await fetch('http://localhost:8080/v1/enterprise/register', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ CompanyName: XSS_NAME, UseCase: 'ui-test stored XSS probe' }),
+  });
+
   // -------------------------------------------------------------------
   // ADMIN CONSOLE
   // -------------------------------------------------------------------
@@ -58,6 +67,9 @@ async function withPage(browser, testFn) {
     const queueText = await page.textContent('#queue-body');
     const queueLoaded = queueText && !queueText.includes('Loading');
     record('admin: KYB queue loads real data', queueLoaded, queueText.slice(0, 80).replace(/\s+/g, ' '));
+    const xssFired = await page.evaluate(() => window.__xss);
+    record('admin: markup in a company name is shown as text, never executed',
+      xssFired === undefined && (queueText || '').includes(XSS_NAME));
 
     // Click into Nodes tab.
     await page.click('nav button[data-view="nodes"]');
@@ -85,7 +97,8 @@ async function withPage(browser, testFn) {
     const loginVisible = await page.isVisible('#login-screen');
     record('wallet: login screen shown on load', loginVisible);
 
-    const phone = '+2348000009999';
+    // A fresh number per run: the per-phone OTP limit (5/hour) applies in dev too.
+    const phone = '+23480' + String(Date.now()).slice(-8);
     await page.fill('#login-phone', phone);
     await page.click('#login-send-otp');
     await page.waitForTimeout(800);

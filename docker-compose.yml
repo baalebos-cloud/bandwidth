@@ -41,6 +41,9 @@ services:
 
   fraud-service:
     build: ./fraud-service
+    environment:
+      APP_ENV: ${APP_ENV:-dev}
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:?set INTERNAL_SERVICE_KEY in .env (run make env)}
     ports: ["127.0.0.1:8082:8082"]
 
   control-plane:
@@ -49,6 +52,11 @@ services:
       <<: *secrets
       DATABASE_URL: postgres://bandwidth:${POSTGRES_PASSWORD:-bandwidth_local_only}@postgres:5432/bandwidth_platform?sslmode=disable
       FRAUD_SERVICE_URL: http://fraud-service:8082
+      OTP_COOLDOWN_SECONDS: ${OTP_COOLDOWN_SECONDS:-60}
+      OTP_PHONE_HOURLY_LIMIT: ${OTP_PHONE_HOURLY_LIMIT:-5}
+      OTP_IP_HOURLY_LIMIT: ${OTP_IP_HOURLY_LIMIT:-30}
+      ENTERPRISE_SIGNUP_HOURLY_LIMIT: ${ENTERPRISE_SIGNUP_HOURLY_LIMIT:-10}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
     ports: ["127.0.0.1:8080:8080"]
     depends_on:
       migrate: { condition: service_completed_successfully }

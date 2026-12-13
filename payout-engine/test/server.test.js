@@ -11,7 +11,11 @@ const { makeMockProvider } = require('../lib/mockProvider');
 
 function token(userId) {
   const h = Buffer.from('{"alg":"HS256","typ":"JWT"}').toString('base64url');
-  const p = Buffer.from(JSON.stringify({ user_id: userId, exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
+  const now = Math.floor(Date.now() / 1000);
+  const p = Buffer.from(JSON.stringify({
+    iss: 'bandwidth-control-plane', aud: 'bandwidth-user', sub: userId, user_id: userId,
+    iat: now, exp: now + 3600, jti: crypto.randomBytes(8).toString('hex'), orig_iat: now,
+  })).toString('base64url');
   return `${h}.${p}.${crypto.createHmac('sha256', process.env.AUTH_SECRET).update(`${h}.${p}`).digest('base64url')}`;
 }
 
@@ -68,5 +72,25 @@ test('listing: own payouts only for users, unfiltered only with the admin key', 
     assert.strictEqual((await fetch(`${base}/v1/payouts?userId=u1`, { headers: { Authorization: `Bearer ${token('u2')}` } })).status, 403);
     assert.strictEqual((await fetch(`${base}/v1/payouts`, { headers: { Authorization: 'Bearer wrong' } })).status, 401);
     assert.strictEqual((await fetch(`${base}/v1/payouts`, { headers: { Authorization: `Bearer ${process.env.ADMIN_API_KEY}` } })).status, 200);
+  });
+});
+
+test('a logged-out (revoked) token cannot create or list payouts', async () => {
+  await withServer(async (base, store) => {
+    const tok = token('u1');
+    store.revoked.add(tok);
+    const r = await post(base, body, { Authorization: `Bearer ${tok}`, 'Idempotency-Key': 'key-revoked-1' });
+    assert.strictEqual(r.status, 401);
+    const l = await fetch(`${base}/v1/payouts?userId=u1`, { headers: { Authorization: `Bearer ${tok}` } });
+    assert.strictEqual(l.status, 403);
+    assert.strictEqual(store.balance('u1'), 100000, 'nothing reserved');
+  });
+});
+
+test('fails closed when revocation cannot be checked', async () => {
+  await withServer(async (base, store) => {
+    store.introspect = async () => { throw new Error('down'); };
+    const r = await post(base, body, { 'Idempotency-Key': 'key-cpdown-1' });
+    assert.strictEqual(r.status, 503);
   });
 });

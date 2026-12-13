@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestReadLenPrefixed(t *testing.T) {
@@ -68,5 +69,46 @@ func TestFinalizeTreatsConflictAsDoneAndDoesNotRetry4xx(t *testing.T) {
 			t.Errorf("status %d: got %v after %d calls, want %v after 1", status, got, calls.Load(), want)
 		}
 		srv.Close()
+	}
+}
+
+func TestReadLenPrefixedRejectsOversizedField(t *testing.T) {
+	big := make([]byte, 2+maxFieldLen+1)
+	big[0], big[1] = byte((maxFieldLen+1)>>8), byte((maxFieldLen+1)&0xff)
+	if _, err := readLenPrefixed(bytes.NewReader(big)); err == nil {
+		t.Fatal("oversized handshake field accepted")
+	}
+	if _, err := readLenPrefixed(bytes.NewReader([]byte{0, 0})); err == nil {
+		t.Fatal("empty handshake field accepted")
+	}
+}
+
+func TestRelayStopsAtByteCap(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	go func() {
+		chunk := make([]byte, 4096)
+		for i := 0; i < 10; i++ {
+			if _, err := client.Write(chunk); err != nil {
+				return
+			}
+		}
+		client.Close()
+	}()
+	n, reason := relayUntilDone(server, time.Second, 10000)
+	if n != 10000 || reason != "session byte cap reached" {
+		t.Fatalf("got %d bytes (%s), want exactly 10000 at the cap", n, reason)
+	}
+}
+
+func TestRelayEndsOnIdleTimeout(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	go client.Write([]byte("hello"))
+	start := time.Now()
+	n, reason := relayUntilDone(server, 100*time.Millisecond, 1<<20)
+	if n != 5 || reason != "idle timeout" || time.Since(start) > 2*time.Second {
+		t.Fatalf("got %d bytes (%s) after %v", n, reason, time.Since(start))
 	}
 }

@@ -49,7 +49,11 @@ func fundedUser(t *testing.T, s *Store, earnGiB uint64) (userID, nodeID string) 
 	if _, err := s.db.Exec(`INSERT INTO users (id, country_code) VALUES ($1, 'NGA')`, userID); err != nil {
 		t.Fatal(err)
 	}
-	nodeID = s.RegisterNode(userID, "fp-"+randomHex(4)).ID
+	node, err := s.RegisterNode(userID, "fp-"+randomHex(4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeID = node.ID
 	if earnGiB > 0 {
 		sess := newApprovedSession(t, s, nodeID)
 		if _, err := s.FinalizeSession(sess, earnGiB*bytesPerGiB, earnGiB*bytesPerGiB); err != nil {
@@ -59,9 +63,18 @@ func fundedUser(t *testing.T, s *Store, earnGiB uint64) (userID, nodeID string) 
 	return userID, nodeID
 }
 
+func mustRegisterEnterprise(t *testing.T, s *Store, name string) *EnterpriseClient {
+	t.Helper()
+	ent, err := s.RegisterEnterpriseClient(name, "testing", "test-"+randomHex(4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ent
+}
+
 func newApprovedSession(t *testing.T, s *Store, nodeID string) string {
 	t.Helper()
-	ent := s.RegisterEnterpriseClient("Test Co "+randomHex(3), "testing")
+	ent := mustRegisterEnterprise(t, s, "Test Co "+randomHex(3))
 	if err := s.ApproveEnterpriseClient(ent.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +131,7 @@ func TestZeroByteSessionCreditsNothing(t *testing.T) {
 func TestSessionTokenAdmitsOneConnection(t *testing.T) {
 	s := testStore(t)
 	_, nodeID := fundedUser(t, s, 0)
-	ent := s.RegisterEnterpriseClient("Claim Co", "testing")
+	ent := mustRegisterEnterprise(t, s, "Claim Co")
 	s.ApproveEnterpriseClient(ent.ID)
 	sess, err := s.CreateSession(nodeID, ent.ID)
 	if err != nil {

@@ -17,5 +17,11 @@ ADMIN_API_KEY=$(openssl rand -hex 32)
 INTERNAL_SERVICE_KEY=$(openssl rand -hex 32)
 AUTH_SECRET=$(openssl rand -hex 32)
 POSTGRES_PASSWORD=$(openssl rand -hex 16)
+# Dev/CI abuse limits: the test suites log in repeatedly from one address,
+# so the per-IP limits and the OTP cooldown are relaxed. The per-phone
+# limit (5/hour) stays on so the suites can prove it works.
+OTP_COOLDOWN_SECONDS=0
+OTP_IP_HOURLY_LIMIT=1000
+ENTERPRISE_SIGNUP_HOURLY_LIMIT=1000
 ENV
 echo "Wrote .env with fresh random secrets"

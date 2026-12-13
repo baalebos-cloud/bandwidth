@@ -2,7 +2,6 @@ package main
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -251,7 +250,7 @@ func handleInternalCreatePayout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in CreatePayoutInput
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	if err := decodeJSON(r, &in); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "invalid JSON body"})
 		return
 	}
@@ -282,7 +281,7 @@ func handleInternalTransitionPayout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in TransitionInput
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	if err := decodeJSON(r, &in); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "invalid JSON body"})
 		return
 	}

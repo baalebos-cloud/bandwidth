@@ -95,9 +95,27 @@ function createApp({ cp, rails }) {
     }
   }
 
+  /**
+   * Verifies a user token locally, then asks the control plane whether it
+   * was revoked. Fails closed: if revocation can't be checked, no payout
+   * data is served. Returns { userId } or { status, error }.
+   */
+  async function authenticateUser(req) {
+    const token = auth.bearerToken(req);
+    const userId = auth.verifyUserToken(token, AUTH_SECRET);
+    if (!userId) return { status: 401, error: 'missing or invalid bearer token' };
+    let r;
+    try { r = await cp.introspect(token); } catch (err) {
+      return { status: 503, error: 'could not verify token status' };
+    }
+    if (!r || r.active !== true) return { status: 401, error: 'token revoked or expired' };
+    return { userId };
+  }
+
   async function handleCreate(req, res) {
-    const userId = auth.verifyUserToken(auth.bearerToken(req), AUTH_SECRET);
-    if (!userId) return sendJSON(res, 401, { error: 'missing or invalid bearer token' });
+    const who = await authenticateUser(req);
+    if (!who.userId) return sendJSON(res, who.status, { error: who.error });
+    const userId = who.userId;
 
     const body = await readBody(req);
     const { value, error } = validatePayoutRequest(body, req.headers['idempotency-key'], railNames);
@@ -132,8 +150,9 @@ function createApp({ cp, rails }) {
     const filterUserId = url.searchParams.get('userId');
     const token = auth.bearerToken(req);
     if (filterUserId) {
-      const authedUserId = auth.verifyUserToken(token, AUTH_SECRET);
-      if (!authedUserId || authedUserId !== filterUserId) {
+      const who = await authenticateUser(req);
+      if (who.status === 503) return sendJSON(res, 503, { error: who.error });
+      if (!who.userId || who.userId !== filterUserId) {
         return sendJSON(res, 403, { error: "cannot view another user's payouts" });
       }
     } else if (!ADMIN_API_KEY || !auth.timingSafeEqualStr(token, ADMIN_API_KEY)) {

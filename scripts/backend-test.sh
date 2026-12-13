@@ -104,8 +104,10 @@ fi
 
 echo ""
 echo "=== 8. Fraud scoring ==="
-HONEST_SCORE=$(curl -s -m 5 -X POST $FS/score -H "Content-Type: application/json" -d '{"gateway_confirmed_bytes":10485811,"client_reported_bytes":10485760,"node_trust_score":72,"node_age_hours":500,"sessions_last_hour":2,"is_datacenter_asn":false}' | sed -n 's/.*"score":\([0-9.]*\).*/\1/p')
-FRAUD_SCORE=$(curl -s -m 5 -X POST $FS/score -H "Content-Type: application/json" -d '{"gateway_confirmed_bytes":10485811,"client_reported_bytes":3000000,"node_trust_score":15,"node_age_hours":2,"sessions_last_hour":14,"is_datacenter_asn":true}' | sed -n 's/.*"score":\([0-9.]*\).*/\1/p')
+check "fraud /score without internal key -> 401" "401" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $FS/score -H "Content-Type: application/json" -d '{}')"
+check "fraud /score with malformed input -> 400" "400" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $FS/score -H "Content-Type: application/json" -H "Authorization: Bearer $INTERNAL_SERVICE_KEY" -d '{"node_trust_score":"high"}')"
+HONEST_SCORE=$(curl -s -m 5 -X POST $FS/score -H "Content-Type: application/json" -H "Authorization: Bearer $INTERNAL_SERVICE_KEY" -d '{"gateway_confirmed_bytes":10485811,"client_reported_bytes":10485760,"node_trust_score":72,"node_age_hours":500,"sessions_last_hour":2,"is_datacenter_asn":false}' | sed -n 's/.*"score":\([0-9.]*\).*/\1/p')
+FRAUD_SCORE=$(curl -s -m 5 -X POST $FS/score -H "Content-Type: application/json" -H "Authorization: Bearer $INTERNAL_SERVICE_KEY" -d '{"gateway_confirmed_bytes":10485811,"client_reported_bytes":3000000,"node_trust_score":15,"node_age_hours":2,"sessions_last_hour":14,"is_datacenter_asn":true}' | sed -n 's/.*"score":\([0-9.]*\).*/\1/p')
 check "honest session scores low (<0.3)" "1" "$(echo "$HONEST_SCORE < 0.3" | bc -l 2>/dev/null || echo 0)"
 check "fraud-shaped session scores high (>0.7)" "1" "$(echo "$FRAUD_SCORE > 0.7" | bc -l 2>/dev/null || echo 0)"
 
@@ -157,6 +159,39 @@ if [ -n "${INTERNAL_SERVICE_KEY:-}" ]; then
 else
   echo "[SKIP] money-correctness checks — export INTERNAL_SERVICE_KEY to run them"
 fi
+echo ""
+echo "=== 12. Security hardening (Phase 2) ==="
+# OTP abuse limits (dev keeps the per-phone limit of 5/hour on).
+FLOOD_PHONE="+2349$(date +%s%N | tail -c 10)"
+FLOOD_CODES=""
+for i in 1 2 3 4 5 6; do
+  FLOOD_CODES="$FLOOD_CODES $(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $CP/v1/auth/request-otp -d "{\"PhoneNumber\":\"$FLOOD_PHONE\"}")"
+done
+check "6th OTP request for one number within an hour -> 429" "200 200 200 200 200 429" "$(echo $FLOOD_CODES)"
+check "OTP request with a malformed phone number -> 400" "400" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $CP/v1/auth/request-otp -d '{"PhoneNumber":"not-a-phone"}')"
+check "wrong HTTP method -> 405" "405" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 $CP/v1/auth/request-otp)"
+
+# Enterprise API keys are shown once at sign-up and never again.
+ENT_LIST=$(curl -s -m 5 $CP/v1/enterprise -H "Authorization: Bearer $ADMIN_API_KEY")
+check "admin enterprise list never contains an API key" "0" "$(echo "$ENT_LIST" | grep -c '"APIKey"\|sk_test_[0-9a-f]\{32\}')"
+WHOAMI=$(curl -s -m 5 $CP/v1/enterprise/whoami -H "Authorization: Bearer $ENT_KEY")
+check "whoami shows only the key prefix" "1" "$(echo "$WHOAMI" | grep -q '"APIKeyPrefix":"sk_test_' && ! echo "$WHOAMI" | grep -q '"APIKey"' && echo 1 || echo 0)"
+check "enterprise sign-up with an empty company name -> 400" "400" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $CP/v1/enterprise/register -d '{"CompanyName":"  ","UseCase":"x"}')"
+
+# CORS allowlist.
+check "CORS preflight from an allowed frontend -> 204" "204" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X OPTIONS $CP/v1/auth/request-otp -H 'Origin: http://localhost:8091' -H 'Access-Control-Request-Method: POST')"
+check "CORS preflight from a foreign origin -> 403" "403" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X OPTIONS $CP/v1/auth/request-otp -H 'Origin: https://evil.example' -H 'Access-Control-Request-Method: POST')"
+
+# Token refresh and logout revoke server-side, in the control plane and the payout engine.
+L_PHONE="+2347$(date +%s%N | tail -c 10)"
+L_CODE=$(curl -s -m 5 -X POST $CP/v1/auth/request-otp -d "{\"PhoneNumber\":\"$L_PHONE\"}" | sed -n 's/.*"code_for_demo_only":"\([0-9]*\)".*/\1/p')
+L_TOKEN=$(curl -s -m 5 -X POST $CP/v1/auth/verify-otp -d "{\"PhoneNumber\":\"$L_PHONE\",\"Code\":\"$L_CODE\"}" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+R_TOKEN=$(curl -s -m 5 -X POST $CP/v1/auth/refresh -H "Authorization: Bearer $L_TOKEN" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+check "refresh issues a new token and revokes the old one" "200 401" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 $CP/v1/wallet/$L_PHONE -H "Authorization: Bearer $R_TOKEN") $(curl -s -o /dev/null -w '%{http_code}' -m 5 $CP/v1/wallet/$L_PHONE -H "Authorization: Bearer $L_TOKEN")"
+curl -s -o /dev/null -m 5 -X POST $CP/v1/auth/logout -H "Authorization: Bearer $R_TOKEN"
+check "after logout the token is refused by the control plane" "401" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 $CP/v1/wallet/$L_PHONE -H "Authorization: Bearer $R_TOKEN")"
+check "after logout the token is refused by the payout engine" "401" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $PE/v1/payouts -H "Content-Type: application/json" -H "Authorization: Bearer $R_TOKEN" -H "Idempotency-Key: suite-$RANDOM-revoked" -d '{"amount":50,"rail":"vtu","phone":"08000000000","network":"MTN"}')"
+
 RECON=$(curl -s -m 10 $CP/v1/admin/reconciliation -H "Authorization: Bearer $ADMIN_API_KEY")
 check "ledger reconciliation reports no violations" "1" "$(echo "$RECON" | grep -q '^{"ok":true' && echo 1 || echo 0)"
 

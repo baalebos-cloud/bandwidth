@@ -32,6 +32,8 @@ function makeMemoryStore() {
     ledger,
     balance,
     credit(userId, amount) { book('platform_revenue', userId, amount, 'seed'); },
+    revoked: new Set(), // tokens "logged out" in tests
+    async introspect(token) { return { active: !this.revoked.has(token) }; },
     async createPayout({ UserID, IdempotencyKey, Amount, Rail, Phone, Network }) {
       for (const p of payouts.values()) {
         if (p.userId === UserID && p.idempotencyKey === IdempotencyKey) {
