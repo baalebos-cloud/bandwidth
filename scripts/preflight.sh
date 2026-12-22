@@ -24,10 +24,13 @@ for name in "${!ENDPOINTS[@]}"; do
   done
   if [ $ok = 1 ]; then echo "preflight: $name OK"; else echo "preflight: $name NOT reachable at $url"; failed=1; fi
 done
-# The relay port speaks TLS, not HTTP: check it accepts a TLS handshake.
-if timeout 5 openssl s_client -connect 127.0.0.1:9443 </dev/null >/dev/null 2>&1; then
-  echo "preflight: gateway TLS :9443 OK"
-else
-  echo "preflight: gateway TLS :9443 NOT reachable"; failed=1
-fi
+# The gateway's node tunnel and customer proxy ports: check that each
+# completes a TLS handshake.
+for port in 9443 8443; do
+  if timeout 5 openssl s_client -connect 127.0.0.1:$port </dev/null >/dev/null 2>&1; then
+    echo "preflight: gateway TLS :$port OK"
+  else
+    echo "preflight: gateway TLS :$port NOT reachable"; failed=1
+  fi
+done
 exit $failed

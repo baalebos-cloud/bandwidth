@@ -1,6 +1,6 @@
 # Backend test suite
 
-`backend-test.sh` runs 30 real assertions against the live backend stack
+`backend-test.sh` runs 69 real assertions against the live backend stack
 — no mocking, real HTTP calls to real running services. It's the
 backend-side counterpart to `frontend/tests/ui-test.js` (which drives a
 real browser against the frontends).
@@ -14,8 +14,12 @@ real browser against the frontends).
 - OTP login (valid code, wrong code, single-use enforcement)
 - Node registration requires and correctly uses a user token
 - Wallet ownership enforcement (own wallet vs. someone else's)
-- A real session creation + relay through the gateway, checked against
-  an actual wallet balance increase — not just an HTTP status code
+- The live relay: a Rust node opens a tunnel, a 4 MB file is downloaded
+  from a public site through proxy and node, its checksum is compared and
+  the owner's credit is checked against its size. Also unsafe targets,
+  bad credentials, and a node pushing bytes to farm earnings. This section
+  needs internet access; `RELAY_TEST_URL` and `RELAY_TEST_SHA1` point it at
+  another file
 - Fraud scoring correctly distinguishes an honest session from a
   fraud-shaped one it wasn't specifically trained on
 - Payout auth and completion
@@ -24,7 +28,7 @@ real browser against the frontends).
 ## Running it
 
 Requires the full backend stack already running — control-plane (:8080),
-gateway (:9443), payout-engine (:8081), fraud-service (:8082) — with
+gateway (:9443 and :8443), payout-engine (:8081), fraud-service (:8082) — with
 matching `ADMIN_API_KEY` / `INTERNAL_SERVICE_KEY` / `AUTH_SECRET`
 exported (see the main README's "Running it" section). Then:
 

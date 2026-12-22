@@ -49,7 +49,7 @@ func fundedUser(t *testing.T, s *Store, earnGiB uint64) (userID, nodeID string) 
 	if _, err := s.db.Exec(`INSERT INTO users (id, country_code) VALUES ($1, 'NGA')`, userID); err != nil {
 		t.Fatal(err)
 	}
-	node, err := s.RegisterNode(userID, "fp-"+randomHex(4))
+	node, err := s.RegisterNode(userID, "fp-"+randomHex(4), "")
 	if err != nil {
 		t.Fatal(err)
 	}

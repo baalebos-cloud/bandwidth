@@ -3,6 +3,7 @@
 *.pem
 *.key
 *_privkey
+node-state.json
 
 # Build artifacts (rebuilt by scripts/setup.sh)
 control-plane/control-plane

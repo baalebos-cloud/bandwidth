@@ -13,5 +13,5 @@ openssl req -x509 -newkey rsa:2048 -nodes \
 # world-readable so the non-root gateway container can read the bind
 # mount. Real deployments mount a real key from a secret store instead.
 chmod 0644 gateway-key.pem
-cp gateway-cert.pem ../client/rust-relay/
+cp gateway-cert.pem ../client/rust-relay/ # the node pins it
 echo "Generated gateway-cert.pem / gateway-key.pem and copied cert into client/rust-relay/"

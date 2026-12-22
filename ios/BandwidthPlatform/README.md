@@ -73,6 +73,11 @@ comment.
   installs/toggles the VPN configuration, `ContentView.swift` is the
   minimal UI (with the required consent copy).
 
+> **Not compatible with the current gateway.** Since Phase 3a the gateway
+> only accepts the yamux tunnel described in
+> `gateway/relayproto/relayproto.go`. `RelaySession.swift` still speaks the
+> old byte-sink protocol and is refused. Phase 5 replaces it.
+
 ## What's simplified, matching where the rest of this project currently stops
 
 Same two caveats as the Android client, for the same reasons (see

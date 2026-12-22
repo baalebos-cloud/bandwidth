@@ -114,21 +114,25 @@ func randomHex(n int) string {
 }
 
 // RegisterNode creates the user row if it doesn't exist yet, then the node.
-func (s *Store) RegisterNode(userID, deviceFP string) (*Node, error) {
+//
+// publicKey is the device's Ed25519 key (base64), which later authenticates
+// the node's tunnel. Registering the same device again with a new key
+// replaces the key; registering without one keeps the key on file.
+func (s *Store) RegisterNode(userID, deviceFP, publicKey string) (*Node, error) {
 	if _, err := s.db.Exec(
 		`INSERT INTO users (id, country_code, status) VALUES ($1, 'NGA', 'active')
 		 ON CONFLICT (id) DO NOTHING`, userID); err != nil {
 		return nil, fmt.Errorf("register node: %w", err)
 	}
 
-	n := &Node{UserID: userID, DeviceFP: deviceFP, TrustScore: 50.0, Status: "pending_verification"}
+	n := &Node{UserID: userID, DeviceFP: deviceFP}
 	row := s.db.QueryRow(
 		`INSERT INTO nodes (user_id, device_fingerprint, os_type, public_key, trust_score, status)
-		 VALUES ($1, $2, 'unspecified', 'unspecified', 50.0, 'pending_verification')
-		 ON CONFLICT (user_id, device_fingerprint) DO UPDATE SET device_fingerprint = EXCLUDED.device_fingerprint
-		 RETURNING id, created_at`,
-		userID, deviceFP)
-	if err := row.Scan(&n.ID, &n.CreatedAt); err != nil {
+		 VALUES ($1, $2, 'unspecified', COALESCE(NULLIF($3, ''), 'unspecified'), 50.0, 'pending_verification')
+		 ON CONFLICT (user_id, device_fingerprint) DO UPDATE SET public_key = COALESCE(NULLIF($3, ''), nodes.public_key)
+		 RETURNING id, trust_score, status, is_datacenter_asn, created_at`,
+		userID, deviceFP, publicKey)
+	if err := row.Scan(&n.ID, &n.TrustScore, &n.Status, &n.IsDatacenterASN, &n.CreatedAt); err != nil {
 		return nil, fmt.Errorf("register node: %w", err)
 	}
 	return n, nil
@@ -157,7 +161,7 @@ func (s *Store) RejectEnterpriseClient(id, reason string) error {
 }
 
 func (s *Store) ListNodes() []*Node {
-	rows, err := s.db.Query(`SELECT id, user_id, device_fingerprint, trust_score, status, is_datacenter_asn, created_at FROM nodes ORDER BY created_at DESC`)
+	rows, err := s.db.Query(`SELECT id, user_id, device_fingerprint, trust_score, status, is_datacenter_asn, last_heartbeat_at, created_at FROM nodes ORDER BY created_at DESC`)
 	if err != nil {
 		return nil
 	}
@@ -165,7 +169,7 @@ func (s *Store) ListNodes() []*Node {
 	var out []*Node
 	for rows.Next() {
 		n := &Node{}
-		if err := rows.Scan(&n.ID, &n.UserID, &n.DeviceFP, &n.TrustScore, &n.Status, &n.IsDatacenterASN, &n.CreatedAt); err == nil {
+		if err := rows.Scan(&n.ID, &n.UserID, &n.DeviceFP, &n.TrustScore, &n.Status, &n.IsDatacenterASN, &n.LastHeartbeat, &n.CreatedAt); err == nil {
 			out = append(out, n)
 		}
 	}
@@ -213,13 +217,10 @@ func (s *Store) CreateSession(nodeID, enterpriseID string) (*BandwidthSession, e
 	var nodeStatus string
 	row := s.db.QueryRow(`SELECT is_datacenter_asn, status FROM nodes WHERE id = $1`, nodeID)
 	if err := row.Scan(&isDatacenter, &nodeStatus); err != nil {
-		return nil, fmt.Errorf("unknown node")
+		return nil, fmt.Errorf("%w: unknown node", errNodeIneligible)
 	}
-	if isDatacenter {
-		return nil, fmt.Errorf("node rejected: datacenter ASN, not eligible to earn")
-	}
-	if nodeStatus == "banned" {
-		return nil, fmt.Errorf("node is banned")
+	if err := nodeEligible(isDatacenter, nodeStatus); err != nil {
+		return nil, err
 	}
 
 	var kybStatus string
@@ -228,7 +229,7 @@ func (s *Store) CreateSession(nodeID, enterpriseID string) (*BandwidthSession, e
 		return nil, fmt.Errorf("unknown enterprise client")
 	}
 	if kybStatus != "approved" {
-		return nil, fmt.Errorf("enterprise client not approved (kyb_status=%s) — no session issued", kybStatus)
+		return nil, fmt.Errorf("%w (kyb_status=%s) — no session issued", errEnterpriseNotApproved, kybStatus)
 	}
 
 	rawToken := randomHex(24)

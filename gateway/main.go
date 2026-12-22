@@ -1,28 +1,33 @@
-// Bandwidth-platform gateway — the enforcement + metering point of the
-// whole system. Two rules this file exists to guarantee:
+// Bandwidth-platform gateway: the relay and metering point of the system.
+//
+// Customers connect to a standard HTTPS proxy (ingress.go). Their traffic
+// leaves the internet side through a node, reached over the tunnel that
+// node keeps open to the gateway (tunnel.go). Two rules this program
+// exists to guarantee:
 //
 //  1. No bytes get relayed for a session the control plane hasn't
 //     explicitly issued (which itself required enterprise KYB approval
-//     and node eligibility — see control-plane/store.go CreateSession).
-//  2. The byte count that gets paid out is the one THIS process measures,
-//     never anything the client claims.
+//     and node eligibility; see control-plane/store.go CreateSession).
+//  2. The byte count that gets paid out is the one THIS process measures
+//     on traffic a customer asked for, never anything a node claims or
+//     sends on its own (session.go).
 package main
 
 import (
-	"bytes"
+	"context"
+	"crypto/sha256"
 	"crypto/tls"
-	"encoding/json"
-	"errors"
 	"flag"
-	"fmt"
-	"io"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -37,7 +42,8 @@ func envOr(key, def string) string {
 // overridable by a flag for ad hoc local runs.
 var (
 	controlPlaneURL = flag.String("control-plane", envOr("CONTROL_PLANE_URL", "http://127.0.0.1:8080"), "control plane base URL (env CONTROL_PLANE_URL)")
-	listenAddr      = flag.String("listen", envOr("GATEWAY_LISTEN_ADDR", ":9443"), "TLS relay listen address (env GATEWAY_LISTEN_ADDR)")
+	listenAddr      = flag.String("listen", envOr("GATEWAY_LISTEN_ADDR", ":9443"), "node tunnel listen address, TLS (env GATEWAY_LISTEN_ADDR)")
+	ingressAddr     = flag.String("ingress-listen", envOr("GATEWAY_INGRESS_ADDR", ":8443"), "customer HTTPS proxy listen address (env GATEWAY_INGRESS_ADDR)")
 	healthAddr      = flag.String("health-listen", envOr("GATEWAY_HEALTH_ADDR", ":9090"), "plain-HTTP health endpoint address, empty to disable (env GATEWAY_HEALTH_ADDR)")
 	certFile        = flag.String("cert", envOr("TLS_CERT_FILE", "gateway-cert.pem"), "TLS certificate (env TLS_CERT_FILE)")
 	keyFile         = flag.String("key", envOr("TLS_KEY_FILE", "gateway-key.pem"), "TLS private key (env TLS_KEY_FILE)")
@@ -45,9 +51,8 @@ var (
 
 // Shared secret authenticating the gateway to the control plane as a
 // trusted internal service — must match INTERNAL_SERVICE_KEY on the
-// control plane. Without this, session validate/finalize calls are
-// rejected with 401, matching the fail-closed posture the rest of this
-// gateway already follows for an unvalidated session.
+// control plane. Without it every control-plane call is
+// rejected with 401, so no node can connect and nothing is relayed.
 var internalServiceKey = os.Getenv("INTERNAL_SERVICE_KEY")
 
 const minSecretLen = 32
@@ -74,27 +79,37 @@ func checkConfig() {
 	}
 }
 
-func doAuthedPost(url string, body []byte) (*http.Response, error) {
-	req, err := http.NewRequest("POST", url, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+internalServiceKey)
-	return controlPlaneClient.Do(req)
-}
-
-// Abuse bounds for the relay listener (Phase 2). All are env-configurable.
+// Limits and timeouts, all env-configurable.
 var (
-	handshakeTimeout = envDuration("GATEWAY_HANDSHAKE_TIMEOUT", 10*time.Second)
-	idleTimeout      = envDuration("GATEWAY_IDLE_TIMEOUT", 60*time.Second)
-	maxSessionBytes  = envUint("GATEWAY_MAX_SESSION_BYTES", 10<<30) // 10 GiB
-	maxConns         = int(envUint("GATEWAY_MAX_CONNS", 1000))
+	handshakeTimeout  = envDuration("GATEWAY_HANDSHAKE_TIMEOUT", 10*time.Second)
+	dialTimeout       = envDuration("GATEWAY_DIAL_TIMEOUT", 20*time.Second)
+	idleTimeout       = envDuration("GATEWAY_IDLE_TIMEOUT", 60*time.Second)
+	maxStreamAge      = envDuration("GATEWAY_MAX_STREAM_AGE", time.Hour)
+	sessionLinger     = envDuration("GATEWAY_SESSION_LINGER", 60*time.Second)
+	sessionMaxAge     = envDuration("GATEWAY_SESSION_MAX_AGE", 30*time.Minute)
+	authCacheTTL      = envDuration("GATEWAY_AUTH_CACHE_TTL", 30*time.Second)
+	syncInterval      = envDuration("GATEWAY_SYNC_INTERVAL", 30*time.Second)
+	maxSessionBytes   = envUint("GATEWAY_MAX_SESSION_BYTES", 10<<30) // 10 GiB
+	maxConns          = int(envUint("GATEWAY_MAX_CONNS", 1000))      // per listener
+	maxStreamsPerNode = int(envUint("GATEWAY_MAX_STREAMS_PER_NODE", 100))
+	allowedPorts      = envPorts("GATEWAY_ALLOWED_PORTS", "80,443")
 )
 
-// maxFieldLen bounds the session id and token in the handshake, so a
-// client cannot make the gateway allocate 64 KiB per connection for free.
-const maxFieldLen = 512
+// maxTunnelStreams is below yamux's backlog of 256 unacknowledged streams,
+// past which opening one would block.
+const maxTunnelStreams = 200
+
+func envPorts(name, def string) map[uint16]bool {
+	ports := map[uint16]bool{}
+	for _, p := range strings.Split(envOr(name, def), ",") {
+		n, err := strconv.ParseUint(strings.TrimSpace(p), 10, 16)
+		if err != nil || n == 0 {
+			log.Fatalf("%s must be a comma-separated list of ports, got %q", name, p)
+		}
+		ports[uint16(n)] = true
+	}
+	return ports
+}
 
 func envDuration(name string, def time.Duration) time.Duration {
 	v := os.Getenv(name)
@@ -120,62 +135,110 @@ func envUint(name string, def uint64) uint64 {
 	return n
 }
 
-// controlPlaneClient bounds every control-plane call; the default client
-// has no timeout and could hang a relay goroutine forever.
-var controlPlaneClient = &http.Client{Timeout: 10 * time.Second}
-
-type countingConn struct {
-	net.Conn
-	bytesRead atomic.Uint64
+// limitListener refuses connections beyond a fixed number of open ones,
+// rather than letting them queue.
+type limitListener struct {
+	net.Listener
+	slots chan struct{}
 }
 
-func (c *countingConn) Read(b []byte) (int, error) {
-	n, err := c.Conn.Read(b)
-	if n > 0 {
-		c.bytesRead.Add(uint64(n))
+func newLimitListener(l net.Listener, n int) *limitListener {
+	return &limitListener{l, make(chan struct{}, n)}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.slots <- struct{}{}:
+			return &limitedConn{Conn: conn, release: func() { <-l.slots }}, nil
+		default:
+			log.Printf("connection limit (%d) reached on %s; refusing %s", cap(l.slots), l.Addr(), conn.RemoteAddr())
+			conn.Close()
+		}
 	}
-	return n, err
+}
+
+type limitedConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitedConn) Close() error {
+	c.once.Do(c.release)
+	return c.Conn.Close()
+}
+
+func mustListen(addr string) net.Listener {
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("listen on %s failed: %v", addr, err)
+	}
+	return newLimitListener(l, maxConns)
 }
 
 func main() {
 	flag.Parse()
 	checkConfig()
-
+	if maxStreamsPerNode > maxTunnelStreams {
+		log.Fatalf("GATEWAY_MAX_STREAMS_PER_NODE must be at most %d", maxTunnelStreams)
+	}
 	cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
 	if err != nil {
 		log.Fatalf("failed to load TLS cert (run scripts/gen-cert.sh first): %v", err)
 	}
-	tlsConfig := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 
-	listener, err := tls.Listen("tcp", *listenAddr, tlsConfig)
-	if err != nil {
-		log.Fatalf("listen failed: %v", err)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
+	cp := newControlPlane(*controlPlaneURL, internalServiceKey)
+	reg := newRegistry(cp, maxStreamsPerNode)
+	go reg.maintain(ctx, syncInterval)
+
+	fingerprint := sha256.Sum256(cert.Certificate[0])
+	tunnels := &tunnelServer{reg: reg, certFingerprint: fingerprint[:], handshakeTimeout: handshakeTimeout, maxStreamAge: maxStreamAge}
+	tunnelListener := tls.NewListener(mustListen(*listenAddr), &tls.Config{
+		Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13,
+	})
+	go tunnels.serve(tunnelListener)
+
+	sessions := newSessionManager(cp, sessionLinger, sessionMaxAge, maxSessionBytes)
+	proxy := &http.Server{
+		Handler: &ingress{
+			cp: cp, reg: reg, sessions: sessions, auth: newAuthCache(cp, authCacheTTL),
+			audit:        slog.New(slog.NewJSONHandler(os.Stdout, nil)),
+			allowedPorts: allowedPorts, dialTimeout: dialTimeout, idleTimeout: idleTimeout, maxStreamAge: maxStreamAge,
+			ctx: ctx,
+		},
+		ReadHeaderTimeout: handshakeTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    16 << 10,
 	}
-	log.Printf("gateway listening on %s, control-plane at %s", *listenAddr, *controlPlaneURL)
+	ingressListener := tls.NewListener(mustListen(*ingressAddr), &tls.Config{
+		// HTTP/1.1 only: CONNECT takes over the whole connection.
+		Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"},
+	})
+	go func() {
+		if err := proxy.Serve(ingressListener); err != http.ErrServerClosed {
+			log.Fatalf("customer proxy stopped: %v", err)
+		}
+	}()
 
 	if *healthAddr != "" {
 		go serveHealth(*healthAddr)
 	}
+	log.Printf("gateway up: node tunnels on %s, customer proxy on %s, control-plane at %s", *listenAddr, *ingressAddr, *controlPlaneURL)
 
-	slots := make(chan struct{}, maxConns)
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			log.Printf("accept error: %v", err)
-			time.Sleep(50 * time.Millisecond)
-			continue
-		}
-		select {
-		case slots <- struct{}{}:
-			go func() {
-				defer func() { <-slots }()
-				handleSession(conn)
-			}()
-		default:
-			log.Printf("connection limit (%d) reached; refusing %s", maxConns, conn.RemoteAddr())
-			conn.Close()
-		}
-	}
+	<-ctx.Done()
+	stop() // a second signal kills the process immediately
+	log.Print("shutting down: finalizing open sessions")
+	tunnelListener.Close()
+	proxy.Close()
+	sessions.shutdown(25 * time.Second)
 }
 
 // serveHealth exposes a plain-HTTP liveness endpoint on a separate port
@@ -193,134 +256,3 @@ func serveHealth(addr string) {
 		log.Printf("health endpoint stopped: %v", err)
 	}
 }
-
-// wire framing for this demo: [2-byte len][session_id][2-byte len][token]
-// then raw relay bytes until EOF. A production build carries this in the
-// WireGuard/session-establishment handshake instead of an ad hoc prefix.
-func readLenPrefixed(r io.Reader) (string, error) {
-	var lenBuf [2]byte
-	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
-		return "", err
-	}
-	n := int(lenBuf[0])<<8 | int(lenBuf[1])
-	if n == 0 || n > maxFieldLen {
-		return "", fmt.Errorf("handshake field length %d out of range 1..%d", n, maxFieldLen)
-	}
-	buf := make([]byte, n)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return "", err
-	}
-	return string(buf), nil
-}
-
-func handleSession(conn net.Conn) {
-	defer conn.Close()
-	cc := &countingConn{Conn: conn}
-
-	// The whole handshake (TLS + both fields) must finish within
-	// handshakeTimeout, so idle or slow-loris connections are dropped.
-	conn.SetDeadline(time.Now().Add(handshakeTimeout))
-	sessionID, err := readLenPrefixed(cc)
-	if err != nil {
-		log.Printf("failed to read session id: %v", err)
-		return
-	}
-	token, err := readLenPrefixed(cc)
-	if err != nil {
-		log.Printf("failed to read token: %v", err)
-		return
-	}
-	conn.SetDeadline(time.Time{})
-
-	if !validateSessionWithControlPlane(sessionID, token) {
-		log.Printf("session %s REJECTED — invalid or unauthorized (no KYB / not eligible)", sessionID)
-		return // refuse to relay a single byte for an unvalidated session
-	}
-	log.Printf("session %s validated — relaying begins", sessionID)
-
-	handshakeBytes := cc.bytesRead.Load()
-	relayed, reason := relayUntilDone(cc, idleTimeout, maxSessionBytes)
-	confirmed := handshakeBytes + relayed
-	log.Printf("session %s ended (%s) GATEWAY_CONFIRMED_BYTES=%d", sessionID, reason, confirmed)
-	finalizeSessionWithControlPlane(sessionID, confirmed)
-}
-
-// relayUntilDone reads relay traffic until EOF, an error, idleTimeout with
-// no data, or maxBytes. It returns the payload bytes counted (never more
-// than maxBytes) and why it stopped. Bytes past the cap are never read, so
-// they are never counted or credited.
-func relayUntilDone(conn net.Conn, idle time.Duration, maxBytes uint64) (uint64, string) {
-	buf := make([]byte, 32*1024)
-	var total uint64
-	for {
-		if total >= maxBytes {
-			return total, "session byte cap reached"
-		}
-		want := uint64(len(buf))
-		if remaining := maxBytes - total; remaining < want {
-			want = remaining
-		}
-		conn.SetReadDeadline(time.Now().Add(idle))
-		n, err := conn.Read(buf[:want])
-		total += uint64(n)
-		var ne net.Error
-		switch {
-		case err == nil:
-		case errors.Is(err, io.EOF):
-			return total, "client closed"
-		case errors.As(err, &ne) && ne.Timeout():
-			return total, "idle timeout"
-		default:
-			return total, "read error: " + err.Error()
-		}
-	}
-}
-
-func validateSessionWithControlPlane(sessionID, token string) bool {
-	body, _ := json.Marshal(map[string]string{"SessionID": sessionID, "Token": token})
-	resp, err := doAuthedPost(*controlPlaneURL+"/v1/sessions/validate", body)
-	if err != nil {
-		log.Printf("control-plane validate call failed: %v", err)
-		return false // fail closed, not open
-	}
-	defer resp.Body.Close()
-	var out struct{ Valid bool }
-	json.NewDecoder(resp.Body).Decode(&out)
-	return out.Valid
-}
-
-// finalizeSessionWithControlPlane reports the gateway's own byte count.
-// The control plane's finalize is idempotent (a replay returns 409 and
-// credits nothing), so the gateway can safely retry transient failures
-// instead of silently dropping a node's earnings.
-func finalizeSessionWithControlPlane(sessionID string, gatewayConfirmedBytes uint64) bool {
-	body, _ := json.Marshal(map[string]any{
-		"SessionID":             sessionID,
-		"GatewayConfirmedBytes": gatewayConfirmedBytes,
-		"ClientReportedBytes":   gatewayConfirmedBytes, // demo client is honest; see rust-relay for the field's real purpose
-	})
-	backoff := 500 * time.Millisecond
-	for attempt := 1; attempt <= finalizeAttempts; attempt++ {
-		resp, err := doAuthedPost(*controlPlaneURL+"/v1/sessions/finalize", body)
-		if err == nil {
-			resp.Body.Close()
-			switch {
-			case resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusConflict:
-				return true // finalized now, or already finalized by an earlier attempt
-			case resp.StatusCode < 500:
-				log.Printf("session %s finalize rejected with %d; not retrying", sessionID, resp.StatusCode)
-				return false
-			}
-			err = fmt.Errorf("status %d", resp.StatusCode)
-		}
-		log.Printf("session %s finalize attempt %d/%d failed: %v", sessionID, attempt, finalizeAttempts, err)
-		if attempt < finalizeAttempts {
-			time.Sleep(backoff)
-			backoff *= 2
-		}
-	}
-	log.Printf("session %s FINALIZE FAILED after %d attempts — GATEWAY_CONFIRMED_BYTES=%d must be finalized manually", sessionID, finalizeAttempts, gatewayConfirmedBytes)
-	return false
-}
-
-const finalizeAttempts = 5

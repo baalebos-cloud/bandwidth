@@ -89,8 +89,8 @@ async function renderConsole(){
   document.getElementById('c-tier').textContent = (c.RateLimitGBDay || 5) + ' GB/day (' + (c.Tier || 'trial') + ')';
   document.getElementById('c-apikey').textContent = c.KYBStatus === 'approved' ? apiKey : 'sk_test_•••• (inactive until approved)';
   document.getElementById('c-curl').textContent =
-`curl -x https://gateway.bandwidthplatform.example:9443 \\
-  -H "Authorization: Bearer ${c.KYBStatus === 'approved' ? apiKey : 'sk_test_...'}" \\
+`curl -x https://gateway.bandwidthplatform.example:8443 \\
+  --proxy-user "${c.KYBStatus === 'approved' ? apiKey : 'sk_test_...'}:" \\
   https://example.com`;
 
   // Scoped to this enterprise only — the portal never had, and should

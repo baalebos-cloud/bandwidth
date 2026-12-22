@@ -24,6 +24,11 @@ production-ready, tested Android app.** The distinction matters:
   real Android Studio build-and-run pass — with a real device or
   emulator — before it's trustworthy.
 
+> **Not compatible with the current gateway.** Since Phase 3a the gateway
+> only accepts the yamux tunnel described in
+> `gateway/relayproto/relayproto.go`. `RelaySession.kt` still speaks the
+> old byte-sink protocol and is refused. Phase 5 replaces it.
+
 ## What's implemented
 
 - `NetworkPolicyMonitor.kt` — Wi-Fi/ethernet-only enforcement as a hard

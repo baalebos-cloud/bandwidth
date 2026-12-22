@@ -1,135 +1,142 @@
-// Reference client for the bandwidth-platform demo — now going through the
-// real auth flow rather than trusting caller-supplied identity:
-//
-//  1. Phone-based OTP login (request-otp -> verify-otp) to get a user
-//     Bearer token. No real SMS provider is wired up in this reference
-//     build, so the OTP is read directly out of the request-otp response
-//     (see control-plane's handleRequestOTP for the same honest caveat).
-//  2. Register a node AS that authenticated user (the token, not a
-//     request field, determines whose node this is).
-//  3. Request a session using the ENTERPRISE'S OWN API KEY — the
-//     enterprise_client_id is no longer a value this program states, it's
-//     resolved server-side from the key.
-//  4. Relay through the gateway exactly as before.
+//! Reference node for the bandwidth platform.
+//!
+//! It keeps one tunnel open to the gateway and connects to the sites
+//! customers ask for, subject to its own safety rules (egress.rs) and the
+//! owner's limits. It earns from traffic customers request. Nothing it
+//! sends on its own is counted.
+//!
+//! First run: creates an Ed25519 device key, logs the owner in by phone and
+//! registers the key. Later runs only need the state file.
 
-use rustls::{ClientConfig, RootCertStore, ClientConnection, StreamOwned};
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::sync::Arc;
+mod api;
+mod egress;
+mod tunnel;
+
+use anyhow::{Context, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use ed25519_dalek::SigningKey;
+use serde::{Deserialize, Serialize};
 use std::fs;
-use std::env;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+use tokio_rustls::rustls::{crypto::aws_lc_rs, ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
 
-fn http_post_json(base_url: &str, path: &str, body: &str, bearer: Option<&str>) -> String {
-    // Minimal hand-rolled HTTP/1.1 client over plain TCP — avoids pulling in
-    // a full HTTP client crate for what is otherwise a handful of calls.
-    let url = base_url.trim_start_matches("http://");
-    let (host, _) = url.split_once('/').unwrap_or((url, ""));
-    let mut stream = TcpStream::connect(host).expect("connect to control-plane failed");
-    let auth_header = match bearer {
-        Some(t) => format!("Authorization: Bearer {}\r\n", t),
-        None => String::new(),
-    };
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n{auth}Content-Length: {len}\r\nConnection: close\r\n\r\n{body}",
-        path = path, host = host, auth = auth_header, len = body.len(), body = body
-    );
-    stream.write_all(request.as_bytes()).expect("write failed");
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp).expect("read failed");
-    resp.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+fn env(name: &str, default: &str) -> String {
+    std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.into())
 }
 
-fn write_len_prefixed(stream: &mut impl Write, s: &str) -> std::io::Result<()> {
-    let bytes = s.as_bytes();
-    let len = bytes.len() as u16;
-    stream.write_all(&len.to_be_bytes())?;
-    stream.write_all(bytes)
+fn env_num<T: FromStr>(name: &str, default: &str) -> Result<T> {
+    let v = env(name, default);
+    v.parse().ok().with_context(|| format!("{name} must be a number, got {v:?}"))
 }
 
-fn extract_json_field(json: &str, field: &str) -> Option<String> {
-    let needle = format!("\"{}\":\"", field);
-    let start = json.find(&needle)? + needle.len();
-    let end = json[start..].find('"')? + start;
-    Some(json[start..end].to_string())
+/// The node's identity. Whoever holds this file can act as this node, so
+/// it is only readable by the owner. The mobile apps keep the key in the
+/// platform keystore instead.
+#[derive(Serialize, Deserialize)]
+struct State {
+    node_id: String,
+    device_key: String,
 }
 
-fn main() -> anyhow::Result<()> {
-    let control_plane = env::var("CONTROL_PLANE_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
-    let phone_number = env::var("DEMO_PHONE_NUMBER").unwrap_or_else(|_| "+2348000000001".into());
-    let enterprise_api_key = env::var("DEMO_ENTERPRISE_API_KEY")
-        .expect("set DEMO_ENTERPRISE_API_KEY (an APPROVED enterprise client's own API key, from its registration response)");
+fn random_key() -> Result<SigningKey> {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("no system randomness: {e}"))?;
+    Ok(SigningKey::from_bytes(&seed))
+}
 
-    // 1a. Request an OTP.
-    let otp_req_body = format!(r#"{{"PhoneNumber":"{}"}}"#, phone_number);
-    let otp_resp = http_post_json(&control_plane, "/v1/auth/request-otp", &otp_req_body, None);
-    let code = extract_json_field(&otp_resp, "code_for_demo_only")
-        .expect("request-otp did not return a demo code — see control-plane logs");
-    println!("Requested OTP for {} (reference build reads it back directly: {})", phone_number, code);
-
-    // 1b. Verify it and get a user token.
-    let verify_body = format!(r#"{{"PhoneNumber":"{}","Code":"{}"}}"#, phone_number, code);
-    let verify_resp = http_post_json(&control_plane, "/v1/auth/verify-otp", &verify_body, None);
-    let user_token = extract_json_field(&verify_resp, "token")
-        .expect("verify-otp failed — check the code and try again");
-    let user_id = extract_json_field(&verify_resp, "user_id").unwrap_or_else(|| phone_number.clone());
-    println!("Logged in as {}", user_id);
-
-    // 2. Register a node — the server derives ownership from user_token,
-    //    not from anything this program states about itself.
-    let device_fp = format!("rust-relay-{}", std::process::id());
-    let node_body = format!(r#"{{"DeviceFingerprint":"{}"}}"#, device_fp);
-    let node_resp = http_post_json(&control_plane, "/v1/nodes/register", &node_body, Some(&user_token));
-    let node_id = extract_json_field(&node_resp, "ID")
-        .expect("node registration failed — check the user token");
-    println!("Registered node {}", node_id);
-
-    // 3. Request a session using the enterprise's own API key — this
-    //    fails closed if that enterprise isn't KYB-approved or this node
-    //    isn't eligible.
-    let sess_body = format!(r#"{{"NodeID":"{}"}}"#, node_id);
-    let sess_resp = http_post_json(&control_plane, "/v1/sessions", &sess_body, Some(&enterprise_api_key));
-    println!("control-plane /v1/sessions response: {}", sess_resp);
-    let session_id = extract_json_field(&sess_resp, "session_id")
-        .expect("session request was rejected — check enterprise KYB status, API key, and node eligibility");
-    let session_token = extract_json_field(&sess_resp, "token").unwrap();
-
-    // 4. Connect to the gateway and present the session token (unrelated
-    //    to the user's login token — this is the gateway-issued,
-    //    session-scoped credential from step 3).
-    let chunk = vec![0xABu8; 32 * 1024];
-    let chunks_to_send: usize = 320; // 10MB known payload
-    let mut client_reported_bytes: u64 = 0;
-
-    let mut root_store = RootCertStore::empty();
-    let cert_pem = fs::read("gateway-cert.pem")
-        .expect("copy gateway-cert.pem from the gateway/ directory into this one first");
-    let mut certs = rustls_pemfile::certs(&mut cert_pem.as_slice())?;
-    for c in certs.drain(..) {
-        root_store.add(&rustls::Certificate(c))?;
+fn load_or_register(path: &str) -> Result<(String, SigningKey)> {
+    match fs::read(path) {
+        Ok(raw) => {
+            let state: State = serde_json::from_slice(&raw).with_context(|| format!("reading {path}"))?;
+            let seed: [u8; 32] = B64
+                .decode(&state.device_key)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("{path}: device_key is not 32 bytes"))?;
+            return Ok((state.node_id, SigningKey::from_bytes(&seed)));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("reading {path}")),
     }
-    let config = ClientConfig::builder()
-        .with_safe_defaults()
-        .with_root_certificates(root_store)
+    let key = random_key()?;
+    let public_key = B64.encode(key.verifying_key().as_bytes());
+    let node_id = api::register_node(
+        &env("CONTROL_PLANE_URL", "http://127.0.0.1:8080"),
+        &env("NODE_PHONE_NUMBER", "+2348000000001"),
+        &public_key,
+        &format!("rust-relay-{public_key}"),
+    )?;
+    let state = State { node_id: node_id.clone(), device_key: B64.encode(key.to_bytes()) };
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| f.write_all(&serde_json::to_vec_pretty(&state)?))
+        .with_context(|| format!("writing {path}"))?;
+    println!("registered node {node_id}");
+    Ok((node_id, key))
+}
+
+fn tls_connector(ca_file: &str) -> Result<TlsConnector> {
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(ca_file).with_context(|| format!("reading {ca_file}"))? {
+        roots.add(cert?)?;
+    }
+    // TLS 1.3 only: rustls is built without its "tls12" feature.
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
         .with_no_client_auth();
-    let server_name = "localhost".try_into().expect("invalid DNS name");
-    let conn = ClientConnection::new(Arc::new(config), server_name)?;
-    let sock = TcpStream::connect("127.0.0.1:9443")?;
-    let mut tls_stream = StreamOwned::new(conn, sock);
+    Ok(TlsConnector::from(Arc::new(config)))
+}
 
-    write_len_prefixed(&mut tls_stream, &session_id)?;
-    write_len_prefixed(&mut tls_stream, &session_token)?;
+fn main() -> Result<()> {
+    let (node_id, key) = load_or_register(&env("NODE_STATE_FILE", "node-state.json"))?;
+    let allowed_ports = env("NODE_ALLOWED_PORTS", "80,443")
+        .split(',')
+        .map(|p| p.trim().parse())
+        .collect::<Result<_, _>>()
+        .context("NODE_ALLOWED_PORTS must be a comma-separated list of ports")?;
+    let cfg = tunnel::Config {
+        node_id,
+        key,
+        gateway_addr: env("GATEWAY_ADDR", "127.0.0.1:9443"),
+        server_name: ServerName::try_from(env("GATEWAY_SERVER_NAME", "localhost"))?,
+        tls: tls_connector(&env("GATEWAY_CA_FILE", "gateway-cert.pem"))?,
+        limits: Arc::new(tunnel::Limits::new(
+            allowed_ports,
+            env_num("NODE_MAX_STREAMS", "64")?,
+            Duration::from_secs(env_num("NODE_IDLE_SECONDS", "90")?),
+            env_num("NODE_MAX_BYTES_PER_DAY", "0")?,
+        )),
+    };
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(keep_connected(&cfg))
+}
 
-    for _ in 0..chunks_to_send {
-        tls_stream.write_all(&chunk)?;
-        client_reported_bytes += chunk.len() as u64;
+/// Reconnects with exponential backoff and jitter, so a gateway restart is
+/// not followed by every node returning in the same instant.
+async fn keep_connected(cfg: &tunnel::Config) -> Result<()> {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let started = Instant::now();
+        let ended = tunnel::run(cfg, || println!("tunnel ready, node {}", cfg.node_id)).await;
+        match ended {
+            Err(e) if e.is::<tunnel::Refused>() => return Err(e),
+            Err(e) => eprintln!("tunnel ended: {e:#}"),
+            Ok(()) => eprintln!("tunnel closed by the gateway"),
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            backoff = Duration::from_secs(1);
+        }
+        let mut r = [0u8; 1];
+        let _ = getrandom::fill(&mut r);
+        tokio::time::sleep(backoff.mul_f64(0.5 + f64::from(r[0]) / 255.0)).await;
+        backoff = (backoff * 2).min(Duration::from_secs(60));
     }
-    tls_stream.flush()?;
-
-    println!("session_id             = {}", session_id);
-    println!("CLIENT_REPORTED_BYTES   = {}", client_reported_bytes);
-    println!("Check the gateway log for GATEWAY_CONFIRMED_BYTES for this session — that,");
-    println!("not this number, is what the control plane just credited to user {}.", user_id);
-    println!("Query balance: curl -H \"Authorization: Bearer {}\" {}/v1/wallet/{}", user_token, control_plane, user_id);
-
-    Ok(())
 }
