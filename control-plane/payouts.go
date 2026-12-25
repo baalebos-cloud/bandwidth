@@ -240,6 +240,30 @@ func (s *Store) ListPayouts(userID string, statuses []string, limit int) ([]*Pay
 	return out, rows.Err()
 }
 
+// ListPayoutsAfter pages through payouts oldest first: pass the last id of
+// one page to get the next, or "" for the first. Unlike ListPayouts it can
+// reach every row, which the payout engine's recovery sweep depends on.
+func (s *Store) ListPayoutsAfter(userID string, statuses []string, afterID string, limit int) ([]*Payout, error) {
+	rows, err := s.db.Query(`SELECT `+payoutColumns+` FROM payout_requests
+		 WHERE ($1 = '' OR user_id = $1)
+		   AND (cardinality($2::text[]) = 0 OR status = ANY($2))
+		   AND ($3 = '' OR (created_at, id) > (SELECT created_at, id FROM payout_requests WHERE id = NULLIF($3, '')::uuid))
+		 ORDER BY created_at, id LIMIT $4`, userID, pqStringArray(append([]string{}, statuses...)), afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Payout{}
+	for rows.Next() {
+		p, err := scanPayout(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 // ---------------------------------------------------------------------
 // Internal HTTP handlers (Bearer: INTERNAL_SERVICE_KEY, payout engine)
 // ---------------------------------------------------------------------
@@ -299,6 +323,7 @@ func handleInternalTransitionPayout(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleInternalListPayouts: GET ?user_id=&status=a,b&id=
+// With order=oldest&after=<id> it pages through every match, oldest first.
 func handleInternalListPayouts(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	if id := q.Get("id"); id != "" {
@@ -314,7 +339,13 @@ func handleInternalListPayouts(w http.ResponseWriter, r *http.Request) {
 	if st := q.Get("status"); st != "" {
 		statuses = splitCSV(st)
 	}
-	list, err := store.ListPayouts(q.Get("user_id"), statuses, 200)
+	var list []*Payout
+	var err error
+	if q.Get("order") == "oldest" {
+		list, err = store.ListPayoutsAfter(q.Get("user_id"), statuses, q.Get("after"), 200)
+	} else {
+		list, err = store.ListPayouts(q.Get("user_id"), statuses, 200)
+	}
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "could not list payouts"})
 		return

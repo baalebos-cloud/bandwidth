@@ -90,7 +90,9 @@ var (
 	authCacheTTL      = envDuration("GATEWAY_AUTH_CACHE_TTL", 30*time.Second)
 	syncInterval      = envDuration("GATEWAY_SYNC_INTERVAL", 30*time.Second)
 	maxSessionBytes   = envUint("GATEWAY_MAX_SESSION_BYTES", 10<<30) // 10 GiB
-	maxConns          = int(envUint("GATEWAY_MAX_CONNS", 1000))      // per listener
+	maxConns          = int(envUint("GATEWAY_MAX_CONNS", 1000))      // customer connections
+	maxNodes          = int(envUint("GATEWAY_MAX_NODES", 10_000))
+	streamWindow      = envUint("GATEWAY_STREAM_WINDOW", 1<<20)
 	maxStreamsPerNode = int(envUint("GATEWAY_MAX_STREAMS_PER_NODE", 100))
 	allowedPorts      = envPorts("GATEWAY_ALLOWED_PORTS", "80,443")
 )
@@ -98,6 +100,14 @@ var (
 // maxTunnelStreams is below yamux's backlog of 256 unacknowledged streams,
 // past which opening one would block.
 const maxTunnelStreams = 200
+
+// The stream window is how much a node may send on one connection before the
+// customer has taken it, so it caps download speed at window / round trip.
+// It is also how much memory one slow customer connection can hold.
+const (
+	minStreamWindow = 256 << 10 // yamux refuses less
+	maxStreamWindow = 16 << 20
+)
 
 func envPorts(name, def string) map[uint16]bool {
 	ports := map[uint16]bool{}
@@ -173,12 +183,12 @@ func (c *limitedConn) Close() error {
 	return c.Conn.Close()
 }
 
-func mustListen(addr string) net.Listener {
+func mustListen(addr string, maxOpen int) net.Listener {
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatalf("listen on %s failed: %v", addr, err)
 	}
-	return newLimitListener(l, maxConns)
+	return newLimitListener(l, maxOpen)
 }
 
 func main() {
@@ -186,6 +196,9 @@ func main() {
 	checkConfig()
 	if maxStreamsPerNode > maxTunnelStreams {
 		log.Fatalf("GATEWAY_MAX_STREAMS_PER_NODE must be at most %d", maxTunnelStreams)
+	}
+	if streamWindow < minStreamWindow || streamWindow > maxStreamWindow {
+		log.Fatalf("GATEWAY_STREAM_WINDOW must be between %d and %d bytes", minStreamWindow, maxStreamWindow)
 	}
 	cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
 	if err != nil {
@@ -200,8 +213,8 @@ func main() {
 	go reg.maintain(ctx, syncInterval)
 
 	fingerprint := sha256.Sum256(cert.Certificate[0])
-	tunnels := &tunnelServer{reg: reg, certFingerprint: fingerprint[:], handshakeTimeout: handshakeTimeout, maxStreamAge: maxStreamAge}
-	tunnelListener := tls.NewListener(mustListen(*listenAddr), &tls.Config{
+	tunnels := &tunnelServer{reg: reg, certFingerprint: fingerprint[:], handshakeTimeout: handshakeTimeout, maxStreamAge: maxStreamAge, streamWindow: uint32(streamWindow)}
+	tunnelListener := tls.NewListener(mustListen(*listenAddr, maxNodes), &tls.Config{
 		Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13,
 	})
 	go tunnels.serve(tunnelListener)
@@ -218,7 +231,7 @@ func main() {
 		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    16 << 10,
 	}
-	ingressListener := tls.NewListener(mustListen(*ingressAddr), &tls.Config{
+	ingressListener := tls.NewListener(mustListen(*ingressAddr, maxConns), &tls.Config{
 		// HTTP/1.1 only: CONNECT takes over the whole connection.
 		Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"},
 	})

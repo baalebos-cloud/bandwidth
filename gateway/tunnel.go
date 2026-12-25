@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/big"
+	mathrand "math/rand/v2"
 	"net"
 	"slices"
 	"strings"
@@ -79,19 +79,86 @@ type stickyEntry struct {
 	expires time.Time
 }
 
+// nodeSet is a list of nodes with constant-time add, remove and random
+// access.
+type nodeSet struct {
+	list []*node
+	pos  map[*node]int
+}
+
+func newNodeSet() *nodeSet { return &nodeSet{pos: map[*node]int{}} }
+
+func (s *nodeSet) add(n *node) {
+	s.pos[n] = len(s.list)
+	s.list = append(s.list, n)
+}
+
+func (s *nodeSet) remove(n *node) {
+	i, ok := s.pos[n]
+	if !ok {
+		return
+	}
+	last := len(s.list) - 1
+	s.list[i] = s.list[last]
+	s.pos[s.list[i]] = i
+	s.list[last] = nil
+	s.list = s.list[:last]
+	delete(s.pos, n)
+}
+
+// pickSample is how many random nodes are compared for each connection.
+// Taking the least busy of a few spreads load almost as evenly as comparing
+// all of them, at a cost that does not grow with the number of nodes.
+const pickSample = 8
+
+// leastBusy returns the least busy usable node of a random sample, or of
+// the whole set if it is small or the sample has none. Nil if there is none.
+func (s *nodeSet) leastBusy(usable func(*node) bool) *node {
+	size := len(s.list)
+	if size == 0 {
+		return nil
+	}
+	var best *node
+	consider := func(n *node) {
+		if (best == nil || n.active < best.active) && usable(n) {
+			best = n
+		}
+	}
+	if size > 4*pickSample {
+		for i := 0; i < pickSample; i++ {
+			consider(s.list[mathrand.IntN(size)])
+		}
+		if best != nil {
+			return best
+		}
+	}
+	// Starting anywhere keeps ties from always going to the same node.
+	start := mathrand.IntN(size)
+	for i := range s.list {
+		consider(s.list[(start+i)%size])
+		if best != nil && best.active == 0 {
+			break
+		}
+	}
+	return best
+}
+
 type registry struct {
 	cp         *controlPlane
 	maxStreams int // relayed connections per node
 
-	mu     sync.Mutex
-	nodes  map[string]*node
-	sticky map[string]stickyEntry
+	mu        sync.Mutex
+	nodes     map[string]*node
+	online    *nodeSet            // the same nodes
+	byCountry map[string]*nodeSet // by upper-case code, without unknown ones
+	sticky    map[string]stickyEntry
 
 	policy atomic.Pointer[egress.Policy] // nil until first loaded
 }
 
 func newRegistry(cp *controlPlane, maxStreams int) *registry {
-	return &registry{cp: cp, maxStreams: maxStreams, nodes: map[string]*node{}, sticky: map[string]stickyEntry{}}
+	return &registry{cp: cp, maxStreams: maxStreams, nodes: map[string]*node{},
+		online: newNodeSet(), byCountry: map[string]*nodeSet{}, sticky: map[string]stickyEntry{}}
 }
 
 // add makes a node available. A node that reconnects before its old tunnel
@@ -99,10 +166,28 @@ func newRegistry(cp *controlPlane, maxStreams int) *registry {
 func (r *registry) add(n *node) {
 	r.mu.Lock()
 	old := r.nodes[n.id]
+	if old != nil {
+		r.forgetLocked(old)
+	}
 	r.nodes[n.id] = n
+	r.online.add(n)
+	if c := strings.ToUpper(n.country); c != "" {
+		if r.byCountry[c] == nil {
+			r.byCountry[c] = newNodeSet()
+		}
+		r.byCountry[c].add(n)
+	}
 	r.mu.Unlock()
 	if old != nil {
 		old.sess.Close()
+	}
+}
+
+func (r *registry) forgetLocked(n *node) {
+	delete(r.nodes, n.id)
+	r.online.remove(n)
+	if c := strings.ToUpper(n.country); r.byCountry[c] != nil {
+		r.byCountry[c].remove(n)
 	}
 }
 
@@ -110,7 +195,7 @@ func (r *registry) remove(n *node) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.nodes[n.id] == n {
-		delete(r.nodes, n.id)
+		r.forgetLocked(n)
 	}
 }
 
@@ -125,7 +210,7 @@ func (r *registry) all() []*node {
 }
 
 // pick reserves a slot on a node: the one this sticky key used last if it
-// is still usable, otherwise the least busy match (ties broken at random).
+// is still usable, otherwise a lightly loaded match.
 // A node whose country is unknown never matches a country request. Returns
 // nil if there is no match. The caller must call done(n) afterwards.
 func (r *registry) pick(country, stickyKey string, exclude []*node) *node {
@@ -141,19 +226,12 @@ func (r *registry) pick(country, stickyKey string, exclude []*node) *node {
 		best = r.nodes[e.nodeID]
 	}
 	if best == nil {
-		ties := int64(0)
-		for _, n := range r.nodes {
-			switch {
-			case !usable(n) || (best != nil && n.active > best.active):
-				continue
-			case best == nil || n.active < best.active:
-				best, ties = n, 1
-			default:
-				ties++
-				if k, err := rand.Int(rand.Reader, big.NewInt(ties)); err == nil && k.Sign() == 0 {
-					best = n
-				}
-			}
+		candidates := r.online
+		if country != "" {
+			candidates = r.byCountry[strings.ToUpper(country)]
+		}
+		if candidates != nil {
+			best = candidates.leastBusy(usable)
 		}
 	}
 	if best == nil {
@@ -264,6 +342,7 @@ type tunnelServer struct {
 	certFingerprint  []byte
 	handshakeTimeout time.Duration
 	maxStreamAge     time.Duration
+	streamWindow     uint32 // 0 means the yamux default
 }
 
 func (t *tunnelServer) serve(l net.Listener) error {
@@ -303,6 +382,9 @@ func (t *tunnelServer) handle(conn net.Conn) error {
 	// A half-closed connection is legitimate for as long as a connection
 	// may live; ingress.go ends abandoned ones much earlier.
 	cfg.StreamCloseTimeout = t.maxStreamAge
+	if t.streamWindow != 0 {
+		cfg.MaxStreamWindowSize = t.streamWindow
+	}
 	sess, err := yamux.Server(conn, cfg)
 	if err != nil {
 		return err

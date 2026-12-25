@@ -58,10 +58,13 @@ function makeControlPlaneClient(baseUrl, internalKey, { timeoutMs = 10000 } = {}
       if (r.status !== 200) throw new Error(`introspect failed: ${r.status}`);
       return r.body;
     },
-    async listPayouts({ userId = '', statuses = [] } = {}) {
+    /** Newest 200, or with oldestFirst a page of 200 starting after the payout id `after`. */
+    async listPayouts({ userId = '', statuses = [], oldestFirst = false, after = '' } = {}) {
       const q = new URLSearchParams();
       if (userId) q.set('user_id', userId);
       if (statuses.length) q.set('status', statuses.join(','));
+      if (oldestFirst) q.set('order', 'oldest');
+      if (after) q.set('after', after);
       const r = await request('GET', `/v1/internal/payouts?${q}`);
       if (r.status !== 200) throw new Error(`list payouts failed: ${r.status}`);
       return r.body;
