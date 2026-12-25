@@ -64,15 +64,24 @@ func main() {
 	mux.HandleFunc("GET /v1/sessions/list", requireAdminAuth(handleListSessions))
 	mux.HandleFunc("GET /v1/admin/reconciliation", requireAdminAuth(handleReconciliation))
 
+	mux.HandleFunc("GET /v1/admin/egress-denylist", requireAdminAuth(handleListDeniedDomains))
+	mux.HandleFunc("POST /v1/admin/egress-denylist", requireAdminAuth(handleAddDeniedDomain))
+	mux.HandleFunc("POST /v1/admin/egress-denylist/remove", requireAdminAuth(handleRemoveDeniedDomain))
+
 	// --- Session creation: enterprise-authenticated, resolves enterprise
 	//     id from the API key itself rather than trusting a body field ---
 	mux.HandleFunc("POST /v1/sessions", requireEnterpriseAuth(store, handleCreateSession))
 
 	// --- Internal service-to-service (Bearer: INTERNAL_SERVICE_KEY) ---
-	mux.HandleFunc("POST /v1/sessions/validate", requireInternalService(handleValidateSession)) // called by the gateway
+	mux.HandleFunc("POST /v1/sessions/validate", requireInternalService(handleValidateSession)) // legacy; the relay claims its sessions in relay/sessions
 	mux.HandleFunc("POST /v1/sessions/finalize", requireInternalService(handleFinalizeSession)) // called by the gateway
-	mux.HandleFunc("POST /v1/ledger/reserve", requireInternalService(handleLedgerReserve))      // legacy
-	mux.HandleFunc("POST /v1/ledger/reverse", requireInternalService(handleLedgerReverse))      // legacy; payouts now use the endpoints below
+	mux.HandleFunc("POST /v1/internal/nodes/authenticate", requireInternalService(handleAuthenticateNode))
+	mux.HandleFunc("POST /v1/internal/nodes/heartbeat", requireInternalService(handleNodeHeartbeat))
+	mux.HandleFunc("POST /v1/internal/relay/authorize", requireInternalService(handleRelayAuthorize))
+	mux.HandleFunc("POST /v1/internal/relay/sessions", requireInternalService(handleOpenRelaySession))
+	mux.HandleFunc("GET /v1/internal/egress-policy", requireInternalService(handleEgressPolicy))
+	mux.HandleFunc("POST /v1/ledger/reserve", requireInternalService(handleLedgerReserve)) // legacy
+	mux.HandleFunc("POST /v1/ledger/reverse", requireInternalService(handleLedgerReverse)) // legacy; payouts now use the endpoints below
 	mux.HandleFunc("GET /v1/internal/payouts", requireInternalService(handleInternalListPayouts))
 	mux.HandleFunc("POST /v1/internal/payouts/create", requireInternalService(handleInternalCreatePayout))
 	mux.HandleFunc("POST /v1/internal/payouts/transition", requireInternalService(handleInternalTransitionPayout))
@@ -284,7 +293,7 @@ func writeRateLimited(w http.ResponseWriter, err error) bool {
 
 func handleRegisterNode(w http.ResponseWriter, r *http.Request) {
 	authedUserID := r.Header.Get("X-Authenticated-User-ID")
-	var req struct{ DeviceFingerprint string }
+	var req struct{ DeviceFingerprint, PublicKey string }
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
@@ -295,7 +304,11 @@ func handleRegisterNode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "DeviceFingerprint required (at most 256 characters)"})
 		return
 	}
-	n, err := store.RegisterNode(authedUserID, req.DeviceFingerprint)
+	if req.PublicKey != "" && !validPublicKey(req.PublicKey) {
+		writeJSON(w, 400, map[string]string{"error": "PublicKey must be a base64-encoded 32-byte Ed25519 public key"})
+		return
+	}
+	n, err := store.RegisterNode(authedUserID, req.DeviceFingerprint, req.PublicKey)
 	if err != nil {
 		log.Printf("%v", err)
 		writeJSON(w, 500, map[string]string{"error": "could not register node"})

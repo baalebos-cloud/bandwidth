@@ -39,7 +39,7 @@ jobs:
           go-version: "1.22"
           cache-dependency-path: |
             control-plane/go.sum
-            gateway/go.mod
+            gateway/go.sum
       - name: gofmt
         run: |
           unformatted=$(gofmt -l control-plane gateway)
@@ -63,8 +63,8 @@ jobs:
           pip install -r fraud-service/requirements-dev.txt
           make test-python
 
-      - name: Rust reference client builds
-        run: make relay-client
+      - name: Rust tests (reference node)
+        run: make test-rust
 
       - name: Shell scripts parse
         run: for f in scripts/*.sh wireguard/*.sh; do bash -n "$f"; done

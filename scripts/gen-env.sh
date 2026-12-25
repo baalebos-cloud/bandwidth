@@ -23,5 +23,8 @@ POSTGRES_PASSWORD=$(openssl rand -hex 16)
 OTP_COOLDOWN_SECONDS=0
 OTP_IP_HOURLY_LIMIT=1000
 ENTERPRISE_SIGNUP_HOURLY_LIMIT=1000
+# Book relay earnings 2 s after the last connection (default 60 s), so the
+# test suite doesn't have to wait.
+GATEWAY_SESSION_LINGER=2s
 ENV
 echo "Wrote .env with fresh random secrets"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Comprehensive backend test suite. Requires all backend services already
-# running (control-plane :8080, gateway :9443, payout-engine :8081,
+# running (control-plane :8080, gateway :9443 and :8443, payout-engine :8081,
 # fraud-service :8082) with matching ADMIN_API_KEY / INTERNAL_SERVICE_KEY /
 # AUTH_SECRET env vars exported before this script runs.
 #
@@ -27,6 +27,7 @@ check() {
 
 CP=http://localhost:8080
 GW_PORT=9443
+INGRESS_PORT=8443
 PE=http://localhost:8081
 FS=http://localhost:8082
 
@@ -58,6 +59,7 @@ check "whoami after approval -> 200" "200" "$WHOAMI_STATUS"
 
 REJ_RESP=$(curl -s -m 5 -X POST $CP/v1/enterprise/register -d '{"CompanyName":"Reject Me Co","UseCase":"Testing rejection"}')
 REJ_ID=$(echo "$REJ_RESP" | sed -n 's/.*"ID":"\([^"]*\)".*/\1/p')
+REJ_KEY=$(echo "$REJ_RESP" | sed -n 's/.*"APIKey":"\([^"]*\)".*/\1/p')
 REJ_STATUS=$(curl -s -m 5 -X POST $CP/v1/enterprise/reject -H "Authorization: Bearer $ADMIN_API_KEY" -d "{\"ID\":\"$REJ_ID\",\"Reason\":\"test\"}" -o /dev/null -w '%{http_code}')
 check "enterprise rejection -> 200" "200" "$REJ_STATUS"
 
@@ -88,18 +90,72 @@ check "own wallet with token -> 200" "200" "$(curl -s -o /dev/null -w '%{http_co
 check "someone else's wallet with my token -> 403" "403" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 $CP/v1/wallet/+2340000000000 -H "Authorization: Bearer $TOKEN")"
 
 echo ""
-echo "=== 7. Session creation + relay (requires the gateway + a built rust-relay client) ==="
+echo "=== 7. Session creation + relay (requires the gateway, a built rust-relay node and internet access) ==="
 SESS_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $CP/v1/sessions -H "Authorization: Bearer $ENT_KEY" -d "{\"NodeID\":\"$NODE_ID\"}")
 check "session creation with approved enterprise + real node -> 201" "201" "$SESS_STATUS"
 
-BAL_BEFORE=$(curl -s -m 5 $CP/v1/wallet/$PHONE -H "Authorization: Bearer $TOKEN" | sed -n 's/.*"balance_minor_units":\([0-9]*\).*/\1/p')
-if [ -x "$(dirname "$0")/../client/rust-relay/target/release/rust-relay" ]; then
-  (cd "$(dirname "$0")/../client/rust-relay" && CONTROL_PLANE_URL=$CP DEMO_PHONE_NUMBER="$PHONE" DEMO_ENTERPRISE_API_KEY="$ENT_KEY" timeout -k 2 10 ./target/release/rust-relay > /tmp/relay_test_output.log 2>&1)
-  sleep 1
-  BAL_AFTER=$(curl -s -m 5 $CP/v1/wallet/$PHONE -H "Authorization: Bearer $TOKEN" | sed -n 's/.*"balance_minor_units":\([0-9]*\).*/\1/p')
-  check "relay through gateway increases the wallet balance" "1" "$([ "${BAL_AFTER:-0}" -gt "${BAL_BEFORE:-0}" ] && echo 1 || echo 0)"
+balance() { curl -s -m 5 $CP/v1/wallet/$PHONE -H "Authorization: Bearer $TOKEN" | sed -n 's/.*"balance_minor_units":\([0-9]*\).*/\1/p'; }
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+NODE_BIN="$ROOT/client/rust-relay/target/release/rust-relay"
+GW_CERT="$ROOT/gateway/gateway-cert.pem"
+# --noproxy '' so a no_proxy variable in the environment can't bypass the gateway.
+via_proxy() { local key="$1"; shift; curl -s -m 60 --noproxy '' -x "https://localhost:$INGRESS_PORT" --proxy-cacert "$GW_CERT" --proxy-user "$key:" "$@"; }
+connect_status() { via_proxy "$1" -o /dev/null -w '%{http_connect}' "$2"; }
+
+# A real, public, immutable file with a published checksum (4 MB), so the
+# relay is checked for content as well as for byte counts.
+RELAY_TEST_URL="${RELAY_TEST_URL:-https://registry.npmjs.org/typescript/-/typescript-5.6.3.tgz}"
+RELAY_TEST_SHA1="${RELAY_TEST_SHA1:-5f3449e31c9d94febb17de03cc081dd56d81db5b}"
+
+if [ -x "$NODE_BIN" ]; then
+  check "proxy with no node connected -> 503" "503" "$(connect_status "$ENT_KEY" https://example.com/)"
+
+  NODE_DIR=$(mktemp -d)
+  CONTROL_PLANE_URL=$CP NODE_PHONE_NUMBER="$PHONE" GATEWAY_ADDR="localhost:$GW_PORT" GATEWAY_CA_FILE="$GW_CERT" \
+    NODE_STATE_FILE="$NODE_DIR/state.json" "$NODE_BIN" > /tmp/relay_test_output.log 2>&1 &
+  NODE_PID=$!
+  trap 'kill $NODE_PID 2>/dev/null; rm -rf "$NODE_DIR"' EXIT
+  for _ in $(seq 1 40); do grep -q "egress policy received" /tmp/relay_test_output.log && break; sleep 0.25; done
+  check "node registers its device key and opens a tunnel" "1" "$(grep -c '^tunnel ready' /tmp/relay_test_output.log)"
+  check "a node that proved its key becomes active" "1" "$(curl -s -m 5 $CP/v1/nodes -H "Authorization: Bearer $ADMIN_API_KEY" | grep -c "\"ID\":\"$(sed -n 's/^registered node //p' /tmp/relay_test_output.log)\"[^}]*\"Status\":\"active\"")"
+
+  BAL_BEFORE=$(balance)
+  check "HTTPS request to a real site through proxy and node -> 200" "200" "$(via_proxy "$ENT_KEY" -o /dev/null -w '%{http_code}' https://example.com/)"
+  GOT_SHA1=$(via_proxy "$ENT_KEY" "$RELAY_TEST_URL" | tee "$NODE_DIR/file" | sha1sum | cut -d' ' -f1)
+  FILE_SIZE=$(wc -c < "$NODE_DIR/file")
+  check "4 MB download through the relay is intact (checksum)" "$RELAY_TEST_SHA1" "$GOT_SHA1"
+
+  check "proxy without an API key -> 407" "407" "$(curl -s -m 10 --noproxy '' -x "https://localhost:$INGRESS_PORT" --proxy-cacert "$GW_CERT" -o /dev/null -w '%{http_connect}' https://example.com/)"
+  check "proxy with an unknown API key -> 407" "407" "$(connect_status sk_test_fake https://example.com/)"
+  check "proxy with a rejected customer's key -> 403" "403" "$(connect_status "$REJ_KEY" https://example.com/)"
+  check "relay to cloud metadata address -> 403" "403" "$(connect_status "$ENT_KEY" https://169.254.169.254:80/)"
+  check "relay to a private address -> 403" "403" "$(connect_status "$ENT_KEY" https://192.168.1.1/)"
+  check "relay to a name that resolves to a private address, refused by the node -> 403" "403 1" "$(connect_status "$ENT_KEY" https://localhost/) $(grep -c '^refused localhost:443 (denied)' /tmp/relay_test_output.log)"
+  check "relay to a port other than 80/443 -> 403" "403" "$(connect_status "$ENT_KEY" https://example.com:22/)"
+  check "relay to a denylisted domain -> 403" "403" "$(connect_status "$ENT_KEY" https://www.nitda.gov.ng/)"
+
+  # The session is finalized GATEWAY_SESSION_LINGER after the last connection.
+  WAIT=90; [ "$GOT_SHA1" = "$RELAY_TEST_SHA1" ] || WAIT=1
+  for _ in $(seq 1 $WAIT); do BAL_AFTER=$(balance); [ "${BAL_AFTER:-0}" -gt "${BAL_BEFORE:-0}" ] && break; sleep 1; done
+  EARNED=$(( ${BAL_AFTER:-0} - ${BAL_BEFORE:-0} ))
+  # 40000 minor units per GiB; TLS and HTTP overhead may add a few percent.
+  MIN=$(( FILE_SIZE * 40000 / 1073741824 )); MAX=$(( MIN + MIN / 20 + 2 ))
+  check "node owner is credited for the bytes the customer received ($MIN..$MAX, got $EARNED)" "1" "$([ "$EARNED" -ge "$MIN" ] && [ "$EARNED" -le "$MAX" ] && [ "$MIN" -gt 0 ] && echo 1 || echo 0)"
+
+  # Farming: push bytes at the gateway the way the pre-Phase-3 node did,
+  # with a genuine, unused session token.
+  F_RESP=$(curl -s -m 5 -X POST $CP/v1/sessions -H "Authorization: Bearer $ENT_KEY" -d "{\"NodeID\":\"$NODE_ID\"}")
+  F_ID=$(echo "$F_RESP" | sed -n 's/.*"session_id":"\([^"]*\)".*/\1/p')
+  F_TOK=$(echo "$F_RESP" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+  { printf "\\x00\\x$(printf %02x ${#F_ID})%s\\x00\\x$(printf %02x ${#F_TOK})%s" "$F_ID" "$F_TOK"; head -c 10485760 /dev/zero; } \
+    | timeout 10 openssl s_client -quiet -connect "localhost:$GW_PORT" >/dev/null 2>&1
+  sleep 4
+  F_STATUS=$(curl -s -m 5 $CP/v1/sessions/mine -H "Authorization: Bearer $ENT_KEY" | grep -o "\"SessionID\":\"$F_ID\"[^}]*" | grep -o '"GatewayConfirmedBytes":[0-9]*')
+  check "a node pushing 10 MB at the gateway earns nothing" "$BAL_AFTER \"GatewayConfirmedBytes\":0" "$(balance) $F_STATUS"
+
+  kill $NODE_PID 2>/dev/null; wait $NODE_PID 2>/dev/null
 else
-  echo "[SKIP] relay test — rust-relay binary not built (run: cd client/rust-relay && cargo build --release)"
+  echo "[SKIP] relay tests — node binary not built (run: make relay-client)"
 fi
 
 echo ""
@@ -191,6 +247,13 @@ check "refresh issues a new token and revokes the old one" "200 401" "$(curl -s 
 curl -s -o /dev/null -m 5 -X POST $CP/v1/auth/logout -H "Authorization: Bearer $R_TOKEN"
 check "after logout the token is refused by the control plane" "401" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 $CP/v1/wallet/$L_PHONE -H "Authorization: Bearer $R_TOKEN")"
 check "after logout the token is refused by the payout engine" "401" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $PE/v1/payouts -H "Content-Type: application/json" -H "Authorization: Bearer $R_TOKEN" -H "Idempotency-Key: suite-$RANDOM-revoked" -d '{"amount":50,"rail":"vtu","phone":"08000000000","network":"MTN"}')"
+
+# Egress denylist administration.
+check "denylist without the admin key -> 401" "401" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 $CP/v1/admin/egress-denylist)"
+DENY="deny-$RANDOM.example"
+deny() { curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST "$CP/v1/admin/egress-denylist$1" -H "Authorization: Bearer $ADMIN_API_KEY" -d "{\"Domain\":\"$2\",\"Reason\":\"suite\"}"; }
+check "denylist add, remove, remove again, invalid name" "200 200 404 400" "$(deny "" "*.$DENY") $(deny /remove "$DENY") $(deny /remove "$DENY") $(deny "" "http://x")"
+check "relay endpoints refuse a wrong internal key" "401 401 401" "$(for p in nodes/authenticate relay/authorize relay/sessions; do curl -s -o /dev/null -w '%{http_code} ' -m 5 -X POST $CP/v1/internal/$p -H 'Authorization: Bearer wrong' -d '{}'; done | sed 's/ $//')"
 
 RECON=$(curl -s -m 10 $CP/v1/admin/reconciliation -H "Authorization: Bearer $ADMIN_API_KEY")
 check "ledger reconciliation reports no violations" "1" "$(echo "$RECON" | grep -q '^{"ok":true' && echo 1 || echo 0)"

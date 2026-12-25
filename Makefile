@@ -3,7 +3,7 @@ SHELL := /usr/bin/env bash
 .DEFAULT_GOAL := help
 COMPOSE ?= docker compose
 
-.PHONY: help env certs build up down logs ps migrate test test-unit test-go test-node test-python relay-client test-e2e test-backend test-ui schema-check reconcile clean
+.PHONY: help env certs build up down logs ps migrate test test-unit test-go test-node test-python test-rust relay-client test-e2e test-backend test-ui schema-check reconcile clean
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
@@ -34,7 +34,7 @@ migrate: ## Apply pending database migrations
 
 test: test-unit ## Alias for test-unit
 
-test-unit: test-go test-node test-python ## Run all unit tests (no running stack needed)
+test-unit: test-go test-node test-python test-rust ## Run all unit tests (no running stack needed)
 
 test-go:
 	cd control-plane && go vet ./... && go test -race ./...
@@ -47,7 +47,10 @@ test-python:
 	cd fraud-service && [ -f fraud_model.joblib ] || python3 train.py >/dev/null
 	cd fraud-service && python3 -m pytest -q tests
 
-relay-client: ## Build the Rust reference client used by the backend suite
+test-rust:
+	cd client/rust-relay && cargo test --locked
+
+relay-client: ## Build the Rust reference node used by the backend suite
 	cd client/rust-relay && cargo build --release --locked
 
 test-e2e: test-backend test-ui ## Run both live suites against the running stack

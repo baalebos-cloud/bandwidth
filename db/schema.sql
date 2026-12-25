@@ -1,4 +1,4 @@
--- Bandwidth Monetization Platform — Core Schema (v4)
+-- Bandwidth Monetization Platform — Core Schema (v5)
 -- Append-only ledger. No mutable balance columns anywhere.
 --
 -- This file is a readable SNAPSHOT of the full current schema. Changes are
@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     user_id TEXT NOT NULL REFERENCES users(id),
     device_fingerprint VARCHAR(128) NOT NULL,
     os_type VARCHAR(20) NOT NULL,
-    public_key TEXT NOT NULL,
+    public_key TEXT NOT NULL, -- base64 Ed25519 device key, or 'unspecified' (such a node cannot open a tunnel)
     isp_asn INTEGER,
     is_datacenter_asn BOOLEAN NOT NULL DEFAULT false,
     country_code CHAR(3),
@@ -162,3 +162,11 @@ CREATE TABLE IF NOT EXISTS revoked_tokens (
     revoked_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expiry ON revoked_tokens (expires_at);
+
+-- Domains (and all their subdomains) no node may connect to on behalf of a
+-- customer. Enforced by the gateway and again by every node.
+CREATE TABLE IF NOT EXISTS egress_denied_domains (
+    domain VARCHAR(253) PRIMARY KEY, -- lower case, no trailing dot
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

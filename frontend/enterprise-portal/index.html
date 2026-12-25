@@ -97,8 +97,8 @@
     <div class="card">
       <h2>Quickstart</h2>
       <p class="desc">Route a request through the gateway once your key is live:</p>
-      <pre id="c-curl">curl -x https://gateway.bandwidthplatform.example:9443 \
-  -H "Authorization: Bearer sk_test_..." \
+      <pre id="c-curl">curl -x https://gateway.bandwidthplatform.example:8443 \
+  --proxy-user "sk_test_...:" \
   https://example.com</pre>
     </div>
 

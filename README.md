@@ -20,8 +20,8 @@ design.
 ```
 bandwidth-platform/
   control-plane/            Go — node registry, KYB gate, session issuance, Postgres-backed ledger
-  gateway/                   Go — TLS relay, authoritative byte counter
-  client/rust-relay/         Rust — reference client (registers, relays a known payload)
+  gateway/                   Go — customer HTTPS proxy, node tunnels, authoritative byte counter
+  client/rust-relay/         Rust — reference node (tunnel to the gateway, own egress safety rules)
   payout-engine/             Node.js — idempotent payout orchestrator + real VTpass adapter
   fraud-service/             Python/Flask — trained scikit-learn fraud-scoring model + API
   wireguard/                 A real, proven userspace WireGuard tunnel (built + tested here)
@@ -43,7 +43,7 @@ than assumed from prior sessions:
 
 | Suite | Result |
 |---|---|
-| Backend (`scripts/backend-test.sh`) — 52 assertions (30 original + Phase 1 money checks + Phase 2 security checks) | **52/52 passed** on the compose stack |
+| Backend (`scripts/backend-test.sh`) — 69 assertions (incl. the live relay checks) | **69/69 passed** |
 | Frontend real-browser tests (`frontend/tests/ui-test.js`) — 21 assertions (incl. a stored-XSS probe) | **21/21 passed**, zero console/page errors |
 | WireGuard standalone tunnel | Fresh keys, fresh interfaces, real encrypted ICMP traffic, 0% packet loss |
 | VTpass adapter | Fails cleanly (not silently) with no credentials configured; rejects an unsupported network before attempting any network call |
@@ -91,6 +91,51 @@ Concretely, in `control-plane/store.go` (now Postgres-backed):
   it just means the session goes out unscored (visible in the admin
   console as "unscored").
 
+## The relay (Phase 3a)
+
+```
+customer --HTTPS proxy (CONNECT)--> gateway :8443
+                                       | picks a node, opens a stream
+node --one outbound TLS 1.3 tunnel--> gateway :9443   (yamux)
+node --TCP--> target site
+```
+
+Customers use any HTTP client with an HTTPS proxy. Options go in the proxy
+username after the API key: `sk_...-country-ng-session-abc123` asks for a
+Nigerian node and keeps using the same one for that session name. The
+customer's own TLS runs end to end; the gateway never sees plaintext.
+
+| Property | How | Verified by |
+|---|---|---|
+| Pushing bytes earns nothing | Bytes count only on streams the gateway opened for a customer, once handed on. A node that opens a stream of its own is disconnected, and the old byte-sink protocol is gone. | Go tests + backend suite (10 MB pushed, 0 credited) |
+| Nodes prove who they are | Ed25519 device key registered at login. The node signs a fresh challenge plus the gateway certificate it sees, so a captured proof is useless elsewhere. The first valid proof moves a node from `pending_verification` to `active`. | Go + DB integration tests |
+| Bans reach live tunnels | Every 30 s the gateway checks its connected nodes with the control plane. | Go + DB integration tests |
+| KYB gate unchanged | Each session is issued by `CreateSession()`. Unknown key: `407` (the proxy form of `401`); not approved: `403`. An approved key is remembered for 30 s. | Go tests + backend suite |
+| No access to the owner's network | The gateway and the node each refuse non-public addresses and ports other than 80/443. The node checks the resolved address and dials exactly that one, which defeats DNS rebinding. | Go + Rust tests, backend suite |
+| Domain denylist | `GET`/`POST /v1/admin/egress-denylist`, `POST .../remove`. Covers subdomains, pushed to connected nodes, enforced on both sides. Starts with `gov.ng`, `mil.ng`, `gov`, `mil`. Nothing is relayed until a list has loaded. | Go + Rust tests, backend suite |
+| Audit trail | One JSON line per customer connection on the gateway's stdout: customer, node, session, target, bytes, result. Never the API key. | Inspected during live runs |
+
+One session covers a customer's traffic on one node, not one connection,
+and ends after 60 s without connections. `SIGTERM` books open sessions
+before the gateway exits; a crash loses the bytes of sessions not yet
+booked.
+
+Known limits of this milestone:
+
+- **Customers are not charged yet.** Node owners are credited from
+  `platform_revenue` as before, so an *approved* customer who also owns a
+  node could still generate earnings at the platform's expense. Prepaid
+  credits (3b) close this. Until then, approve only customers you trust.
+- **Country targeting matches nothing yet**, because no node has a known
+  country until GeoLite2 is wired in. Such requests get `503`.
+- The denylist is by name, so a customer connecting to a raw public IP
+  address is not covered by it.
+- The use case a customer declares at KYB does not restrict targets yet.
+- The fraud model has only seen synthetic data and treats many sessions
+  per hour as suspicious, which a busy honest node may also show.
+- The Android and iOS sources still speak the old protocol and cannot
+  connect to this gateway. They move to the new one in Phase 5.
+
 ## Money-movement guarantees (Phase 1)
 
 All of these are covered by database integration tests in
@@ -128,7 +173,7 @@ Postgres) and by section 11 of `scripts/backend-test.sh`:
 ## Authentication
 
 Every endpoint that needs to know "who is asking" now actually checks,
-rather than trusting a caller-supplied field. Four separate auth
+rather than trusting a caller-supplied field. Five separate auth
 mechanisms, each matched to what's actually asking:
 
 | Who | Mechanism | Enforced on |
@@ -136,7 +181,8 @@ mechanisms, each matched to what's actually asking:
 | End users (people sharing bandwidth) | Phone-based OTP login → signed token (`control-plane/auth.go`) | Node registration, wallet balance, ledger history, payout requests |
 | Enterprise clients (bandwidth buyers) | Their own API key, issued once at registration | Session creation — the enterprise id is *resolved from the key*, never trusted from a request body |
 | Platform operators | `ADMIN_API_KEY` | KYB approve/reject, node/session listing, unfiltered payout listing |
-| Backend services (gateway, payout-engine) | Shared `INTERNAL_SERVICE_KEY` | Session validate/finalize, ledger reserve/reverse |
+| Backend services (gateway, payout-engine) | Shared `INTERNAL_SERVICE_KEY` | Node login, relay sessions, finalize, egress policy, ledger reserve/reverse |
+| Nodes | Ed25519 device key, registered by the owner | Opening a tunnel to the gateway |
 
 The user token is a hand-rolled but standard-shaped HS256 JWT
 (`header.payload.signature`, HMAC-SHA256, base64url) — verified
@@ -166,10 +212,9 @@ logic in isolation):
   token, not from a `userId` field in the request body — so a caller can
   no longer trigger a payout against someone else's balance just by
   naming their id.
-- The full Rust reference client now performs its own real login (OTP →
-  token → node registration → enterprise-keyed session request) rather
-  than being handed pre-authenticated identity — this is the same code
-  path a real client would use.
+- The Rust reference node performs its own real login (OTP → token → node
+  registration with its device key) on first start, then authenticates
+  its tunnel with that key alone.
 - All three frontends' actual API call sequences were simulated against
   the live, auth-enforced backend (signup → whoami → approve → whoami →
   sessions/mine for the enterprise portal; OTP login → wallet → node
@@ -196,12 +241,10 @@ exists. That is deliberate.
 | Enterprise sign-up | Name/use-case validated (400), 10 sign-ups per IP per hour. | Backend suite + DB integration test |
 | HTTP surface | Method-specific routes (405 on the wrong method), 64 KiB body limit, server read/write/idle timeouts, panic recovery, `Cache-Control: no-store`, and a CORS allowlist (`CORS_ALLOWED_ORIGINS`, default: the three local frontends) instead of `*`. | Go unit tests + backend suite |
 | Fraud service | `/score` requires the internal service key (constant-time compare), validates input (400), caps body size, and refuses to start outside dev without a strong key. Scoring stays fail-open for finalization. | pytest + backend suite |
-| Gateway | 10 s handshake deadline, 60 s idle timeout, per-session byte cap (`GATEWAY_MAX_SESSION_BYTES`, 10 GiB, bytes past the cap are never read or credited), handshake field size limit, and a connection cap (`GATEWAY_MAX_CONNS`). | Go unit tests |
+| Gateway | 10 s handshake deadline, 60 s idle timeout, per-session byte cap (`GATEWAY_MAX_SESSION_BYTES`, 10 GiB, bytes past the cap are never credited), frame size limits, and a connection cap per listener (`GATEWAY_MAX_CONNS`). | Go unit tests |
 
-Still open and deliberately left for Phase 3: user ids are still phone
-numbers (opaque `usr_…` ids are planned), and the gateway is still a byte
-sink, so the earnings model can be farmed until the real relay data path
-exists.
+Still open and planned for milestone 3c: user ids are still phone numbers
+(opaque `usr_…` ids are planned).
 
 **Demo secrets, disclosed rather than hidden**: `ADMIN_API_KEY`,
 `INTERNAL_SERVICE_KEY`, and `AUTH_SECRET` all fall back to hardcoded
@@ -222,7 +265,7 @@ client) and Node 20+ (for the browser suite).
 make env certs   # generate .env (random secrets, APP_ENV=dev) and the demo TLS cert
 make up          # build all images, run migrations, start everything, wait for healthchecks
 make test-unit   # Go/Node/Python unit tests (no stack needed)
-make test-e2e    # backend suite (52 assertions) + browser suite (21 assertions)
+make test-e2e    # backend suite (69 assertions, needs internet access) + browser suite (21 assertions)
 make schema-check
 make down        # or `make clean` to also drop the database volume
 ```
@@ -334,22 +377,26 @@ NODE_RESP=$(curl -s -X POST localhost:8080/v1/nodes/register \
   -H "Authorization: Bearer $USER_TOKEN" -d '{"DeviceFingerprint":"fp-abc-123"}')
 NODE_ID=$(echo "$NODE_RESP" | sed -n 's/.*"ID":"\([^"]*\)".*/\1/p')
 
-# Relay 10MB through the gateway — the reference client below does its
-# own full login/registration/session flow, so this just needs the
-# enterprise's key:
+# Start a node. It logs in as the owner, registers its own device key and
+# keeps a tunnel open to the gateway (the state file makes later starts
+# skip the login):
 cd client/rust-relay
-CONTROL_PLANE_URL=http://127.0.0.1:8080 \
-DEMO_PHONE_NUMBER="$PHONE" DEMO_ENTERPRISE_API_KEY="$ENT_API_KEY" \
-./target/release/rust-relay
+NODE_PHONE_NUMBER="$PHONE" ./target/release/rust-relay &
 cd ../..
+
+# Browse through it as the customer. The API key is the proxy username:
+curl -x https://localhost:8443 --proxy-cacert gateway/gateway-cert.pem \
+  --proxy-user "$ENT_API_KEY:" https://example.com
 ```
 
-Refresh the Wallet dashboard (sign in with the same phone number) —
-balance and activity now reflect the real relay session. Refresh the
-Admin console's Sessions tab to see the ML fraud score attached to that
-session. Use the wallet's "Redeem" buttons to trigger a real
-payout-engine call (mock VTU provider unless you've set
-`VTPASS_API_KEY`/`VTPASS_SECRET_KEY` — see `.env.example`).
+A session's bytes are credited `GATEWAY_SESSION_LINGER` (default 60 s)
+after its last connection ends. Then refresh the Wallet dashboard (sign in
+with the same phone number) and the Admin console's Sessions tab, which
+also shows the ML fraud score. Small requests earn less than one kobo and
+round down to nothing, so download a few MB to see a balance. Use the
+wallet's "Redeem" buttons to trigger a real payout-engine call (mock VTU
+provider unless you've set `VTPASS_API_KEY`/`VTPASS_SECRET_KEY`; see
+`.env.example`).
 
 ### Fraud model training (standalone)
 
@@ -519,12 +566,10 @@ or "the right API calls return the right JSON."
   credentials available here.
 - **No SMS delivery** — outside `APP_ENV=dev` login is impossible until
   Twilio is wired in (Phase 3).
-- **The gateway is a byte sink** — it counts bytes the node sends rather
-  than relaying real enterprise traffic, so earnings can be farmed. The
-  real relay data path is Phase 3.
-- No production security hardening (OS-level sandboxing, private-IP
-  egress blocking, domain/IP threat-intel filtering beyond the ML fraud
-  score) — specified in `docs/bandwidth-monetization-blueprint.md` §2,
+- **Customers are not charged for traffic yet** (milestone 3b), and the
+  other limits listed under "The relay (Phase 3a)".
+- No OS-level sandboxing of the node and no threat-intel feed for the
+  domain denylist — specified in `docs/bandwidth-monetization-blueprint.md` §2,
   not implemented in this pass.
 - The fraud model is trained on **synthetic** data — realistic in
   structure, not real production traffic. Retraining on real labeled
@@ -536,8 +581,8 @@ or "the right API calls return the right JSON."
 1. Update the Android and iOS clients for the new auth flow (OTP login,
    enterprise-keyed sessions) — they're the one piece of client code not
    yet consistent with how the Rust client and web frontends now work.
-2. Phase 3: the real relay data path (multiplexed TLS tunnel), Twilio
-   SMS and opaque user ids, per the Phase 3 design doc.
+2. The rest of Phase 3, per its design doc: prepaid credits (3b), opaque
+   user ids and Twilio SMS (3c), the deployment pipeline (3d).
 3. Get real VTpass sandbox credentials and verify `payout-engine/providers/vtpass.js`
    against the actual API before considering VTU wiring done, not just code-complete.
 4. Decide whether to invest in wiring WireGuard into the real transport now
