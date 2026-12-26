@@ -287,7 +287,9 @@ func (s *Store) ClaimSession(sessionID, token string) bool {
 // FinalizeSession closes a session with the gateway's final byte count. It
 // moves no money: the bytes become usage, which only BookUsage books. The
 // gateway now ends sessions through its usage reports (RecordUsage); this
-// stays for gateways from before that.
+// stays for sessions opened by a gateway from before that, so node owners
+// are still paid for them. Such a gateway can't open new ones: that needs a
+// lease (OpenRelaySession).
 func (s *Store) FinalizeSession(sessionID string, gatewayConfirmedBytes, clientReportedBytes uint64) error {
 	tx, err := s.db.Begin()
 	if err != nil {

@@ -90,7 +90,7 @@ func (m *sessionManager) acquire(c *customer, apiKey, nodeID string) (*relaySess
 	m.current[key] = s
 	m.mu.Unlock()
 
-	id, err := m.cp.openSession(apiKey, nodeID)
+	id, err := m.cp.openSession(m.meter.gatewayID, apiKey, nodeID)
 	m.mu.Lock()
 	s.id, s.err = id, err
 	if err != nil {

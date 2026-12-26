@@ -210,6 +210,9 @@ const (
 	refusedNotApproved = "not_approved"
 )
 
+// errNoLease means a gateway tried to relay without reserving credit first.
+var errNoLease = errors.New("the gateway holds no credit lease for this customer")
+
 type Lease struct {
 	// RemainingBytes may be relayed on top of what the gateway has reported.
 	RemainingBytes int64 `json:"remaining_bytes"`

@@ -140,11 +140,22 @@ func (s *Store) AuthorizeEnterprise(apiKey string) (string, error) {
 }
 
 // OpenRelaySession issues a session through CreateSession (still the one
-// KYB and node gate) and claims it for the calling gateway in one step.
-func (s *Store) OpenRelaySession(apiKey, nodeID string) (string, error) {
+// KYB and node gate) and claims it for the calling gateway in one step. The
+// gateway must hold a lease for the customer, so one that doesn't check
+// credit, such as a version from before metering, can't relay for anyone.
+func (s *Store) OpenRelaySession(gatewayID, apiKey, nodeID string) (string, error) {
 	enterpriseID, err := s.AuthorizeEnterprise(apiKey)
 	if err != nil {
 		return "", err
+	}
+	var leased bool
+	if err := s.db.QueryRow(
+		`SELECT EXISTS (SELECT 1 FROM credit_leases WHERE enterprise_client_id = $1 AND gateway_id = $2 AND expires_at > now())`,
+		enterpriseID, gatewayID).Scan(&leased); err != nil {
+		return "", err
+	}
+	if !leased {
+		return "", errNoLease
 	}
 	sess, err := s.CreateSession(nodeID, enterpriseID)
 	if err != nil {
@@ -218,6 +229,8 @@ func writeRelayError(w http.ResponseWriter, what string, err error) {
 		writeJSON(w, 401, map[string]string{"error": err.Error()})
 	case errors.Is(err, errEnterpriseNotApproved):
 		writeJSON(w, 403, map[string]string{"error": err.Error()})
+	case errors.Is(err, errNoLease):
+		writeJSON(w, 402, map[string]string{"error": err.Error()})
 	case errors.Is(err, errNodeIneligible):
 		writeJSON(w, 409, map[string]string{"error": err.Error()})
 	default:
@@ -276,12 +289,12 @@ func handleRelayAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleOpenRelaySession(w http.ResponseWriter, r *http.Request) {
-	var req struct{ APIKey, NodeID string }
+	var req struct{ GatewayID, APIKey, NodeID string }
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	id, err := store.OpenRelaySession(req.APIKey, req.NodeID)
+	id, err := store.OpenRelaySession(req.GatewayID, req.APIKey, req.NodeID)
 	if err != nil {
 		writeRelayError(w, "session creation", err)
 		return

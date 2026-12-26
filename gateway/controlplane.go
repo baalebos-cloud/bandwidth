@@ -111,11 +111,11 @@ func (c *controlPlane) authorize(apiKey string) (string, error) {
 	return out.EnterpriseID, err
 }
 
-func (c *controlPlane) openSession(apiKey, nodeID string) (string, error) {
+func (c *controlPlane) openSession(gatewayID, apiKey, nodeID string) (string, error) {
 	var out struct {
 		SessionID string `json:"session_id"`
 	}
-	err := c.relayCall("/v1/internal/relay/sessions", map[string]string{"APIKey": apiKey, "NodeID": nodeID}, &out)
+	err := c.relayCall("/v1/internal/relay/sessions", map[string]string{"GatewayID": gatewayID, "APIKey": apiKey, "NodeID": nodeID}, &out)
 	if err == nil && out.SessionID == "" {
 		err = errors.New("open session: empty session id")
 	}

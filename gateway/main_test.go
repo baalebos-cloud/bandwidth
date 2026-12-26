@@ -117,6 +117,9 @@ func (f *fakeControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		reply(200, map[string]string{"enterprise_id": "ent-1"})
 	case "/v1/internal/relay/sessions":
+		if status == 0 && req.GatewayID == "" {
+			status = 402
+		}
 		if status == 0 && f.banned[req.NodeID] {
 			status = 409
 		}

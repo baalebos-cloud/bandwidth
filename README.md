@@ -217,8 +217,11 @@ credit and its top-ups in the portal.
   running late.
 
 **Upgrading.** Stop the old gateway, upgrade the control plane (migration
-000007), then start the new gateway. The old gateway does not check credit,
-and the new one refuses all traffic without the new control plane. Customers
+000007), then start the new gateway. The two versions refuse to relay with
+each other: an old gateway can't open sessions, because it holds no lease,
+and a new one gets no lease from an old control plane. If an old gateway is
+still running after the upgrade, the sessions it already had open are still
+charged, and can take a customer below zero. Customers
 without credit get `402` from then on, so record their top-ups first.
 Rolling the migration back keeps the usage records.
 
