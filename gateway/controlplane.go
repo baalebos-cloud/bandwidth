@@ -2,12 +2,10 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"time"
 )
@@ -113,11 +111,11 @@ func (c *controlPlane) authorize(apiKey string) (string, error) {
 	return out.EnterpriseID, err
 }
 
-func (c *controlPlane) openSession(apiKey, nodeID string) (string, error) {
+func (c *controlPlane) openSession(gatewayID, apiKey, nodeID string) (string, error) {
 	var out struct {
 		SessionID string `json:"session_id"`
 	}
-	err := c.relayCall("/v1/internal/relay/sessions", map[string]string{"APIKey": apiKey, "NodeID": nodeID}, &out)
+	err := c.relayCall("/v1/internal/relay/sessions", map[string]string{"GatewayID": gatewayID, "APIKey": apiKey, "NodeID": nodeID}, &out)
 	if err == nil && out.SessionID == "" {
 		err = errors.New("open session: empty session id")
 	}
@@ -137,40 +135,25 @@ func (c *controlPlane) deniedDomains() ([]string, error) {
 	return *out.DeniedDomains, nil
 }
 
-const finalizeAttempts = 5
+type usageReport struct {
+	GatewayID string
+	Sessions  []sessionTotal
+	Leases    []string // customers to grant a new lease
+	Release   bool     // hand back everything unused
+}
 
-// finalize reports the gateway's own byte count. The control plane's
-// finalize is idempotent (a replay returns 409 and credits nothing), so
-// transient failures are retried instead of dropping a node's earnings.
-func (c *controlPlane) finalize(ctx context.Context, sessionID string, confirmedBytes uint64) bool {
-	body := map[string]any{
-		"SessionID":             sessionID,
-		"GatewayConfirmedBytes": confirmedBytes,
-		// Nodes do not report a count of their own yet, so there is
-		// nothing to compare against. This is a fraud signal only and is
-		// never paid on.
-		"ClientReportedBytes": confirmedBytes,
+type lease struct {
+	RemainingBytes int64  `json:"remaining_bytes"`
+	Full           bool   `json:"full"`
+	ValidSeconds   int    `json:"valid_seconds"`
+	Refusal        string `json:"refusal"`
+}
+
+// reportUsage is the metering call. Repeating it is always safe.
+func (c *controlPlane) reportUsage(r usageReport) (map[string]lease, error) {
+	var out struct {
+		Leases map[string]lease `json:"leases"`
 	}
-	backoff := 500 * time.Millisecond
-	for attempt := 1; attempt <= finalizeAttempts; attempt++ {
-		status, err := c.do(http.MethodPost, "/v1/sessions/finalize", body, nil)
-		switch {
-		case err == nil || status == http.StatusConflict:
-			return true // finalized now, or already finalized by an earlier attempt
-		case status >= 400 && status < 500:
-			log.Printf("session %s finalize rejected with %d; not retrying", sessionID, status)
-			return false
-		}
-		log.Printf("session %s finalize attempt %d/%d failed: %v", sessionID, attempt, finalizeAttempts, err)
-		if attempt == finalizeAttempts {
-			break
-		}
-		select {
-		case <-time.After(backoff):
-		case <-ctx.Done():
-		}
-		backoff *= 2
-	}
-	log.Printf("session %s FINALIZE FAILED after %d attempts — GATEWAY_CONFIRMED_BYTES=%d must be finalized manually", sessionID, finalizeAttempts, confirmedBytes)
-	return false
+	_, err := c.do(http.MethodPost, "/v1/internal/relay/usage", r, &out)
+	return out.Leases, err
 }

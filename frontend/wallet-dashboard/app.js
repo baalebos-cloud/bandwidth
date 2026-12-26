@@ -110,6 +110,7 @@ async function loadWallet(){
   if (!Number.isInteger(w.balance_minor_units)) return;
   const [whole, cents] = naira(w.balance_minor_units).replace('₦','').split('.');
   document.getElementById('balance').innerHTML = '₦' + esc(whole) + '<small>.' + esc(cents||'00') + '</small>';
+  document.getElementById('pending').textContent = naira(w.pending_minor_units || 0);
 }
 
 async function loadActivity(){
@@ -117,14 +118,16 @@ async function loadActivity(){
   const list = document.getElementById('activity-list');
   if (!Array.isArray(history) || history.length === 0){ list.innerHTML = '<div class="empty">No activity yet. Share some bandwidth to start earning.</div>'; return; }
 
-  let sessionCount = 0, totalEarned = 0;
-  history.forEach(e => { if (e.ReferenceType === 'bandwidth_earning' && e.Direction === 'credit'){ sessionCount++; totalEarned += e.AmountMinorUnits; } });
-  document.getElementById('session-count').textContent = sessionCount;
+  // 'usage' is one hour's traffic for one customer; 'bandwidth_earning' is
+  // how single sessions were paid before that.
+  const isEarning = e => e.ReferenceType === 'usage' || e.ReferenceType === 'bandwidth_earning';
+  let totalEarned = 0;
+  history.forEach(e => { if (isEarning(e) && e.Direction === 'credit') totalEarned += e.AmountMinorUnits; });
   document.getElementById('total-earned').textContent = naira(totalEarned);
 
   list.innerHTML = history.slice(0, 25).map(e => {
     const isCredit = e.Direction === 'credit';
-    const label = e.ReferenceType === 'bandwidth_earning' ? 'Bandwidth shared'
+    const label = isEarning(e) ? 'Bandwidth shared'
                 : e.ReferenceType === 'payout' ? 'Redeemed'
                 : e.ReferenceType === 'payout_reversal' ? 'Redemption refunded'
                 : e.ReferenceType;

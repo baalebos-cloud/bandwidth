@@ -1,6 +1,7 @@
 const { chromium } = require('playwright');
 
 const ADMIN_KEY = process.env.ADMIN_API_KEY;
+const INTERNAL_KEY = process.env.INTERNAL_SERVICE_KEY; // plays the gateway
 const SCREENSHOT_DIR = '/tmp/ui-test-screenshots';
 const results = [];
 
@@ -157,6 +158,24 @@ async function withPage(browser, testFn) {
       await page.waitForTimeout(1000);
       const appVisible = await page.isVisible('#app-main');
       record('wallet: correct code logs in and shows the app', appVisible);
+
+      // The credited customer sends 1 GiB through this user's node: it shows
+      // as on the way, then moves to the balance when it is booked.
+      const api = async (path, key, body) => (await fetch('http://localhost:8080' + path, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }, body: JSON.stringify(body),
+      })).json();
+      const userToken = await page.evaluate(() => localStorage.getItem('wallet_token'));
+      const node = await api('/v1/nodes/register', userToken, { DeviceFingerprint: 'ui-test' });
+      const session = await api('/v1/sessions', creditCustomer.APIKey, { NodeID: node.ID });
+      await api('/v1/sessions/validate', INTERNAL_KEY, { SessionID: session.session_id, Token: session.token });
+      await api('/v1/sessions/finalize', INTERNAL_KEY, { SessionID: session.session_id, GatewayConfirmedBytes: 2 ** 30, ClientReportedBytes: 2 ** 30 });
+      await page.reload();
+      await page.waitForTimeout(800);
+      const shown = `${await page.textContent('#pending')} / ${await page.textContent('#balance')}`;
+      record('wallet: new earnings show as on the way until booked', shown.includes('₦400.00'), shown);
+      const booked = await page.waitForFunction(() => document.getElementById('balance').textContent === '₦400.00'
+        && document.getElementById('activity-list').textContent.includes('Bandwidth shared'), null, { timeout: 30000 }).then(() => true, () => false);
+      record('wallet: booked earnings reach the balance and the activity list', booked, await page.textContent('#balance'));
       await page.screenshot({ path: `${SCREENSHOT_DIR}/08-wallet-dashboard.png`, fullPage: true });
 
       const balanceText = await page.textContent('#balance');
@@ -205,8 +224,9 @@ async function withPage(browser, testFn) {
     await page.waitForTimeout(1000);
     const creditLeft = await page.textContent('#c-credit');
     const topupRows = await page.locator('#topups-body tr').allTextContents();
-    record('enterprise: customer sees credit left and its one top-up',
-      creditLeft === '₦50,000.50' && topupRows.length === 1 && topupRows[0].includes('UI-'), `${creditLeft} / ${topupRows}`);
+    const usedToday = await page.textContent('#c-used');
+    record('enterprise: customer sees credit left after 1 GiB, usage today and its one top-up',
+      creditLeft === '₦49,000.50' && usedToday === '1.00 GiB' && topupRows.length === 1 && topupRows[0].includes('UI-'), `${creditLeft} / ${usedToday} / ${topupRows}`);
     await page.screenshot({ path: `${SCREENSHOT_DIR}/11-enterprise-credit.png`, fullPage: true });
 
     record('enterprise: no console errors during flow', consoleErrors.length === 0, consoleErrors.join(' | '));

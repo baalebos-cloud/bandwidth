@@ -33,7 +33,7 @@ func TestOverlappingFinalizesDoNotExhaustThePool(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := s.FinalizeSession(id, bytesPerGiB, bytesPerGiB)
+			err := s.FinalizeSession(id, bytesPerGiB, bytesPerGiB)
 			errs <- err
 		}()
 	}

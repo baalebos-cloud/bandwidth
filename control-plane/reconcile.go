@@ -86,6 +86,29 @@ var reconciliationQueries = []struct{ name, description, query string }{
 		 LEFT JOIN enterprise_topups t ON t.id::text = l.reference_id AND l.account_id = 'ent:' || t.enterprise_client_id
 		 WHERE l.account_type='customer_credit' AND l.direction='credit'
 		   AND (l.reference_type <> 'customer_topup' OR t.id IS NULL)`},
+	{"usage_booked_wrongly", "booked usage must have charged the customer and paid the node owner exactly what its row says",
+		`SELECT u.id::text FROM usage_hourly u JOIN nodes n ON n.id = u.node_id
+		 LEFT JOIN ledger_entries d ON d.reference_type='usage' AND d.reference_id=u.id::text
+		      AND d.account_id='ent:' || u.enterprise_client_id AND d.direction='debit'
+		 LEFT JOIN ledger_entries c ON c.reference_type='usage' AND c.reference_id=u.id::text
+		      AND c.account_id=n.user_id AND c.direction='credit'
+		 WHERE CASE WHEN u.booked_at IS NULL THEN d.id IS NOT NULL OR c.id IS NOT NULL
+		            ELSE COALESCE(d.amount_minor_units, 0) <> u.charged_minor_units
+		              OR COALESCE(c.amount_minor_units, 0) <> u.earned_minor_units END`},
+	{"booking_without_usage", "usage bookings must come from a usage row",
+		`SELECT DISTINCT l.reference_id FROM ledger_entries l
+		 LEFT JOIN usage_hourly u ON u.id::text = l.reference_id
+		 WHERE l.reference_type='usage' AND u.id IS NULL`},
+	{"metered_bytes_mismatch", "every byte reported for a session must be in usage exactly once",
+		`SELECT COALESCE(s.k, u.k) FROM
+		   (SELECT enterprise_client_id || '/' || node_id AS k, SUM(gateway_confirmed_bytes) AS bytes
+		      FROM bandwidth_sessions WHERE last_report_at IS NOT NULL GROUP BY 1) s
+		 FULL JOIN
+		   (SELECT enterprise_client_id || '/' || node_id AS k, SUM(bytes) AS bytes FROM usage_hourly GROUP BY 1) u ON u.k = s.k
+		 WHERE COALESCE(s.bytes, 0) <> COALESCE(u.bytes, 0)`},
+	{"usage_booking_overdue", "finished usage must be booked within three hours; otherwise the worker is not running",
+		`SELECT id::text FROM usage_hourly WHERE booked_at IS NULL AND hour < now() - interval '4 hours'
+		   AND bytes::numeric * customer_price >= 100::numeric * 1073741824`},
 	{"checkpoint_mismatch", "a saved balance must equal the full ledger history up to its entry",
 		`SELECT c.account_id FROM account_checkpoints c
 		 LEFT JOIN ledger_entries l ON l.account_id = c.account_id AND l.id <= c.through_entry_id

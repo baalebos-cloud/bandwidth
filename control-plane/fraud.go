@@ -20,9 +20,8 @@ func envOr(key, def string) string {
 // scoreSessionForFraud gathers the features the model needs from Postgres,
 // calls the fraud-scoring service, and returns (score, flagged, ok). ok is
 // false if scoring couldn't happen for any reason (service down, bad node
-// id, etc.) — the caller (FinalizeSession) treats that as "leave unscored"
-// rather than blocking or failing the session. A fraud model being briefly
-// unavailable must never be able to stop a legitimate payout from settling.
+// id, etc.) — the caller (the worker) then leaves the session unscored. A
+// fraud model being briefly unavailable must never stop money from settling.
 func scoreSessionForFraud(sessionID, nodeID string, gatewayBytes, clientBytes uint64, s *Store) (score float64, flagged bool, ok bool) {
 	var trustScore float64
 	var isDatacenter bool
@@ -47,7 +46,7 @@ func scoreSessionForFraud(sessionID, nodeID string, gatewayBytes, clientBytes ui
 		"is_datacenter_asn":       isDatacenter,
 	})
 
-	client := http.Client{Timeout: 2 * time.Second} // fraud scoring must never meaningfully delay finalization
+	client := http.Client{Timeout: 2 * time.Second}
 	req, err := http.NewRequest(http.MethodPost, fraudServiceURL+"/score", bytes.NewReader(reqBody))
 	if err != nil {
 		return 0, false, false

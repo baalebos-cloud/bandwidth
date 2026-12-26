@@ -1,23 +1,29 @@
 package main
 
 import (
-	"context"
 	"errors"
-	"log"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
 // relaySession is one control-plane bandwidth session: the traffic of one
 // customer over one node. Connections are pooled into a session, because
-// one page load opens dozens of them and each would otherwise be its own
-// ledger booking, rounded down to nothing.
+// one page load opens dozens of them and each would otherwise be a separate
+// control-plane call and database row.
 type relaySession struct {
-	id    string
-	key   sessionKey
-	bytes atomic.Uint64
-	cap   uint64
+	id       string
+	key      sessionKey
+	customer *customer
+	cap      int64
+
+	// Guarded by customer.mu.
+	bytes    int64 // relayed so far: this is what the customer pays for
+	reserved int64 // relayed, or reserved by a write in progress
+
+	// Guarded by meter.mu.
+	reported   int64 // the last total the control plane acknowledged
+	reportedAt time.Time
+	final      bool
 
 	ready chan struct{} // closed once id or err is set
 	err   error
@@ -25,50 +31,49 @@ type relaySession struct {
 	// Guarded by sessionManager.mu.
 	refs    int
 	opened  time.Time
-	retired bool // no new connections; finalize when the last one ends
-	done    bool // finalize has started
+	retired bool // no new connections; ends with its last one
+	done    bool // handed to the meter as ended
 	linger  *time.Timer
 }
 
 type sessionKey struct{ enterpriseID, nodeID string }
 
-// count adds relayed bytes and reports whether the session may carry more.
-func (s *relaySession) count(n int) bool {
-	return s.bytes.Add(uint64(n)) < s.cap
+func (s *relaySession) full() bool {
+	s.customer.mu.Lock()
+	defer s.customer.mu.Unlock()
+	return s.reserved >= s.cap
 }
 
 type sessionManager struct {
 	cp       *controlPlane
+	meter    *meter
 	linger   time.Duration // how long an idle session waits for another connection
 	maxAge   time.Duration // after this, new connections get a new session
-	maxBytes uint64
+	maxBytes int64
 
 	mu      sync.Mutex
 	current map[sessionKey]*relaySession
 	closing bool
-	open    sync.WaitGroup // sessions not yet finalized
-	ctx     context.Context
-	cancel  context.CancelFunc
 }
 
-func newSessionManager(cp *controlPlane, linger, maxAge time.Duration, maxBytes uint64) *sessionManager {
-	ctx, cancel := context.WithCancel(context.Background())
-	return &sessionManager{cp: cp, linger: linger, maxAge: maxAge, maxBytes: maxBytes,
-		current: map[sessionKey]*relaySession{}, ctx: ctx, cancel: cancel}
+func newSessionManager(cp *controlPlane, meter *meter, linger, maxAge time.Duration, maxBytes int64) *sessionManager {
+	return &sessionManager{cp: cp, meter: meter, linger: linger, maxAge: maxAge, maxBytes: maxBytes,
+		current: map[sessionKey]*relaySession{}}
 }
 
 // acquire returns the current session for this customer and node, opening
 // one with the control plane (which applies the KYB and node gates) if
-// needed. The caller must release it when its connection ends.
-func (m *sessionManager) acquire(enterpriseID, apiKey, nodeID string) (*relaySession, error) {
-	key := sessionKey{enterpriseID, nodeID}
+// needed. The caller must release it when its connection ends, and hold its
+// reference to the customer until then.
+func (m *sessionManager) acquire(c *customer, apiKey, nodeID string) (*relaySession, error) {
+	key := sessionKey{c.id, nodeID}
 	m.mu.Lock()
 	if m.closing {
 		m.mu.Unlock()
 		return nil, errors.New("gateway shutting down")
 	}
 	s := m.current[key]
-	if s != nil && (time.Since(s.opened) > m.maxAge || s.bytes.Load() >= s.cap) {
+	if s != nil && (time.Since(s.opened) > m.maxAge || s.full()) {
 		m.retireLocked(s)
 		s = nil
 	}
@@ -81,11 +86,11 @@ func (m *sessionManager) acquire(enterpriseID, apiKey, nodeID string) (*relaySes
 		<-s.ready
 		return s, s.err
 	}
-	s = &relaySession{key: key, cap: m.maxBytes, ready: make(chan struct{}), refs: 1, opened: time.Now()}
+	s = &relaySession{key: key, customer: c, cap: m.maxBytes, ready: make(chan struct{}), refs: 1, opened: time.Now()}
 	m.current[key] = s
 	m.mu.Unlock()
 
-	id, err := m.cp.openSession(apiKey, nodeID)
+	id, err := m.cp.openSession(m.meter.gatewayID, apiKey, nodeID)
 	m.mu.Lock()
 	s.id, s.err = id, err
 	if err != nil {
@@ -93,7 +98,7 @@ func (m *sessionManager) acquire(enterpriseID, apiKey, nodeID string) (*relaySes
 			delete(m.current, key)
 		}
 	} else {
-		m.open.Add(1)
+		m.meter.track(s)
 	}
 	m.mu.Unlock()
 	close(s.ready)
@@ -121,7 +126,7 @@ func (m *sessionManager) release(s *relaySession) {
 	})
 }
 
-// retireLocked stops new connections joining s, and finalizes it if no
+// retireLocked stops new connections joining s, and ends it if no
 // connection is using it.
 func (m *sessionManager) retireLocked(s *relaySession) {
 	s.retired = true
@@ -132,17 +137,11 @@ func (m *sessionManager) retireLocked(s *relaySession) {
 		return
 	}
 	s.done = true
-	go func() {
-		defer m.open.Done()
-		// Connections stop at the cap, but the last chunk may cross it.
-		n := min(s.bytes.Load(), s.cap)
-		log.Printf("session %s ended GATEWAY_CONFIRMED_BYTES=%d", s.id, n)
-		m.cp.finalize(m.ctx, s.id, n)
-	}()
+	m.meter.end(s)
 }
 
-// shutdown finalizes every session, waiting up to timeout. Connections
-// must already have been told to stop.
+// shutdown ends every session and reports it, waiting up to timeout.
+// Connections must already have been told to stop.
 func (m *sessionManager) shutdown(timeout time.Duration) {
 	m.mu.Lock()
 	m.closing = true
@@ -152,12 +151,5 @@ func (m *sessionManager) shutdown(timeout time.Duration) {
 		}
 	}
 	m.mu.Unlock()
-	done := make(chan struct{})
-	go func() { m.open.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(timeout):
-		log.Printf("shutdown: some sessions were not finalized within %v", timeout)
-	}
-	m.cancel()
+	m.meter.shutdown(timeout)
 }

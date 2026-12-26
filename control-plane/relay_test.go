@@ -125,14 +125,22 @@ func TestOpenRelaySessionGates(t *testing.T) {
 	s := testStore(t)
 	nodeID, _ := keyedNode(t, s)
 	ent := mustRegisterEnterprise(t, s, "Relay Co")
-	if _, err := s.OpenRelaySession("sk_test_unknown", nodeID); !errors.Is(err, errUnknownAPIKey) {
+	if _, err := s.OpenRelaySession("gw", "sk_test_unknown", nodeID); !errors.Is(err, errUnknownAPIKey) {
 		t.Fatalf("unknown key: %v", err)
 	}
-	if _, err := s.OpenRelaySession(ent.APIKey, nodeID); !errors.Is(err, errEnterpriseNotApproved) {
+	if _, err := s.OpenRelaySession("gw", ent.APIKey, nodeID); !errors.Is(err, errEnterpriseNotApproved) {
 		t.Fatalf("pending KYB: %v", err)
 	}
 	s.ApproveEnterpriseClient(ent.ID)
-	id, err := s.OpenRelaySession(ent.APIKey, nodeID)
+	if _, err := s.OpenRelaySession("gw", ent.APIKey, nodeID); !errors.Is(err, errNoLease) {
+		t.Fatalf("no lease: %v", err)
+	}
+	s.TopUpCustomer(ent.ID, 1000, "RELAY-"+randomHex(8), "")
+	mustLease(t, s, "gw", ent.ID)
+	if _, err := s.OpenRelaySession("", ent.APIKey, nodeID); !errors.Is(err, errNoLease) {
+		t.Fatalf("a gateway from before metering: %v", err)
+	}
+	id, err := s.OpenRelaySession("gw", ent.APIKey, nodeID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +150,7 @@ func TestOpenRelaySessionGates(t *testing.T) {
 		t.Fatalf("session is %q, want it already claimed (active)", status)
 	}
 	s.db.Exec(`UPDATE nodes SET status='banned' WHERE id=$1`, nodeID)
-	if _, err := s.OpenRelaySession(ent.APIKey, nodeID); !errors.Is(err, errNodeIneligible) {
+	if _, err := s.OpenRelaySession("gw", ent.APIKey, nodeID); !errors.Is(err, errNodeIneligible) {
 		t.Fatalf("banned node: %v", err)
 	}
 }

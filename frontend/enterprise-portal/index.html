@@ -84,14 +84,17 @@
       <h2>Account</h2>
       <div class="grid2">
         <div class="stat"><div class="label">Company</div><div class="value" id="c-name" style="font-size:16px;">—</div></div>
-        <div class="stat"><div class="label">Tier / daily rate limit</div><div class="value" id="c-tier" style="font-size:16px;">—</div></div>
+        <div class="stat"><div class="label">Daily traffic limit</div><div class="value" id="c-tier" style="font-size:16px;">—</div></div>
       </div>
     </div>
 
     <div class="card">
       <h2>Prepaid credit</h2>
-      <p class="desc">Credit is added when your bank transfer has been received and checked. Traffic is not charged against it yet.</p>
-      <div class="stat"><div class="label">Credit left</div><div class="value" id="c-credit">—</div></div>
+      <p class="desc">Credit is added when your bank transfer has been received and checked. Traffic in both directions is charged against it. At zero, requests are refused until you top up.</p>
+      <div class="grid2">
+        <div class="stat"><div class="label">Credit left</div><div class="value" id="c-credit">—</div></div>
+        <div class="stat"><div class="label">Traffic used today (Lagos time)</div><div class="value" id="c-used">—</div></div>
+      </div>
       <table style="margin-top:14px;">
         <thead><tr><th>Date</th><th>Amount</th><th>Bank reference</th></tr></thead>
         <tbody id="topups-body"><tr><td colspan="3" class="empty">No top-ups yet.</td></tr></tbody>

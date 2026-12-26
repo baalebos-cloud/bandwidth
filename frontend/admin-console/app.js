@@ -21,6 +21,7 @@ function fmtMoney(minorUnits){
   const n = Number(minorUnits) || 0, abs = Math.abs(n);
   return (n < 0 ? '-' : '') + '₦' + Math.floor(abs/100).toLocaleString('en-US') + '.' + String(abs%100).padStart(2, '0');
 }
+function fmtGiB(bytes){ return ((Number(bytes) || 0) / 2**30).toFixed(2) + ' GiB'; }
 function truncate(s, n=18){ s = String(s ?? ''); return esc(s.length > n ? s.slice(0, n) + '…' : s); }
 function pill(status){ return `<span class="pill ${esc(status)}">${esc(status)}</span>`; }
 
@@ -122,14 +123,15 @@ async function loadCredit(){
     if (select.selectedIndex < 0) select.value = '';
   }
   document.getElementById('credit-body').innerHTML = !Array.isArray(clients)
-    ? '<tr><td colspan="4" class="empty">Could not load balances.</td></tr>'
+    ? '<tr><td colspan="5" class="empty">Could not load balances.</td></tr>'
     : clients.map(c => `
     <tr>
       <td>${esc(c.CompanyName)}</td>
       <td class="mono">${truncate(c.ID)}</td>
       <td>${pill(c.KYBStatus)}</td>
       <td class="mono">${esc(fmtMoney(c.CreditMinorUnits))}</td>
-    </tr>`).join('') || '<tr><td colspan="4" class="empty">No enterprise clients registered yet.</td></tr>';
+      <td class="mono">${esc(fmtGiB(c.UsedTodayBytes))} of ${esc(c.RateLimitGBDay)}</td>
+    </tr>`).join('') || '<tr><td colspan="5" class="empty">No enterprise clients registered yet.</td></tr>';
   document.getElementById('topups-body').innerHTML = !Array.isArray(topups)
     ? '<tr><td colspan="5" class="empty">Could not load top-ups.</td></tr>'
     : topups.map(t => `
