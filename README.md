@@ -65,7 +65,7 @@ intermittent sandbox behavior, not a bug in the service itself.
 |---|---|
 | control-plane, gateway, rust-relay | Compiled, run, and verified end-to-end repeatedly, now against real Postgres |
 | Persistent DB (Postgres) | **Real.** Schema loaded, control-plane rewritten against `database/sql` + `lib/pq`. Proven durable: data survived across separate tool-call/process boundaries when the app processes didn't |
-| ML fraud scoring | **Real.** A `RandomForestClassifier` trained on synthetic-but-structured data (0.999 ROC-AUC on a held-out split), served via Flask, wired into `FinalizeSession`, verified to correctly separate honest sessions (score 0.001) from fraud-shaped ones (score 0.994) it wasn't explicitly trained on |
+| ML fraud scoring | **Real.** A `RandomForestClassifier` trained on synthetic-but-structured data (0.999 ROC-AUC on a held-out split), served via Flask, called for every finished session, verified to correctly separate honest sessions (score 0.001) from fraud-shaped ones (score 0.994) it wasn't explicitly trained on |
 | VTU wiring (VTpass adapter) | **Code-complete against the real, documented API contract** (real endpoint paths, real `request_id` format rules, real header shape). **Not tested against the live API** — no credentials available in this sandbox. Verified to fail cleanly without credentials rather than silently no-op |
 | WireGuard | **Proven working** as a standalone tunnel — real keys, real handshake, real encrypted ICMP and TCP/HTTP traffic, all actually run in this sandbox. **Not yet wired into the gateway/client transport** — see `wireguard/README.md` for exactly what remains |
 | Mobile — Android (Kotlin) | Real source, syntax-checked with an actual Kotlin compiler (zero genuine errors found — see `mobile/README.md`). **Never compiled into an APK or run** — no Android SDK in this sandbox |
@@ -76,20 +76,21 @@ intermittent sandbox behavior, not a bug in the service itself.
 ## The core guarantee this demonstrates
 
 **No enterprise client gets a session, and no node gets paid, without
-passing through explicit gates — and the number that gets paid is always
-the gateway's own count, never the client's claim.**
+passing through explicit gates — and the number that gets charged and paid
+is always the gateway's own count, never the client's claim.**
 
 Concretely, in `control-plane/store.go` (now Postgres-backed):
 - `CreateSession()` refuses to issue a session token unless the enterprise
   client's `kyb_status == 'approved'` and the node isn't flagged as a
   datacenter ASN or banned — enforced by a real SQL query against
   persisted state, not an in-memory map that resets on restart.
-- `FinalizeSession()` is the *only* place bytes become ledger credit,
-  using the gateway's own measured byte count, and now also calls the
-  real fraud-scoring service and logs the result to `fraud_score_log`
-  before crediting — a scoring-service outage never blocks the credit,
-  it just means the session goes out unscored (visible in the admin
-  console as "unscored").
+- `BookUsage()` (`usage.go`) is the *only* place bytes become money. It
+  works from the gateway's own measured byte count, and charges the customer
+  and pays the node owner in one ledger group. `FinalizeSession()` only
+  closes a session.
+- Finished sessions are scored by the fraud service in the background and
+  logged to `fraud_score_log`. A scoring outage never blocks money; the
+  session just stays "unscored" in the admin console.
 
 ## The relay (Phase 3a)
 
@@ -116,16 +117,11 @@ customer's own TLS runs end to end; the gateway never sees plaintext.
 | Audit trail | One JSON line per customer connection on the gateway's stdout: customer, node, session, target, bytes, result. Never the API key. | Inspected during live runs |
 
 One session covers a customer's traffic on one node, not one connection,
-and ends after 60 s without connections. `SIGTERM` books open sessions
-before the gateway exits; a crash loses the bytes of sessions not yet
-booked.
+and ends after 60 s without connections. `SIGTERM` reports open sessions
+before the gateway exits; a crash loses at most the last 10 s of traffic.
 
 Known limits of this milestone:
 
-- **Customers are not charged yet.** Node owners are credited from
-  `platform_revenue` as before, so an *approved* customer who also owns a
-  node could still generate earnings at the platform's expense. Prepaid
-  credits (3b) close this. Until then, approve only customers you trust.
 - **Country targeting matches nothing yet**, because no node has a known
   country until GeoLite2 is wired in. Such requests get `503`.
 - The denylist is by name, so a customer connecting to a raw public IP
@@ -154,8 +150,8 @@ treat these as relative figures, not capacity promises.
   once wait for each other for ever.
 - **Fraud scoring is the slow part of a finalize** (about 65 ms each). In a
   large burst some scores pass their 2 s limit: those sessions are paid but
-  left unscored (100 of 200 in the restart test). Phase 4 moves scoring to a
-  queue.
+  left unscored (100 of 200 in the restart test). Since Phase 3b-2 scoring
+  runs in the background and retries for a day.
 - **Only one gateway can run usefully**: its node list is in memory.
 
 ## Customer credit (Phase 3b-1)
@@ -163,8 +159,7 @@ treat these as relative figures, not capacity promises.
 Customers pay by bank transfer. An admin records each transfer in the admin
 console (or `POST /v1/admin/enterprise/{id}/topup` with `AmountMinorUnits`,
 `BankReference` and an optional internal `Note`), and the customer sees the
-credit and its top-ups in the portal. **Traffic is not charged against
-credit yet**; that is Phase 3b-2.
+credit and its top-ups in the portal.
 
 - **A bank reference is credited once, ever**, for any customer. Spaces and
   letter case are ignored. A repeat gets `409` with the original top-up, so
@@ -178,27 +173,70 @@ credit yet**; that is Phase 3b-2.
   balance read saves a balance in `account_checkpoints`, and later reads add
   up only what came after it. Reading an account with 1 million entries took
   about 6 ms instead of 122 ms. The table is a cache: deleting any row is safe.
-- **Every wallet and customer booking must go through `bookPair()`**, which
+- **Every wallet and customer booking must go through `bookGroup()`** (or `bookPair()`), which
   takes the account's lock. An insert that skips it can commit behind a
   checkpoint and vanish from the balance. Reconciliation compares every
   checkpoint with the full history to catch that.
 
+## Charging for traffic (Phase 3b-2)
+
+> **The prices are placeholders** (NGN 1,000 per GiB for customers, NGN 400
+> of it for the node owner). Set `CUSTOMER_PRICE_MINOR_PER_GIB` and
+> `EARNING_RATE_MINOR_PER_GIB` before charging anyone. A GiB is 2^30 bytes,
+> and both directions count.
+
+1. **Reserve.** The gateway asks the control plane for a lease: up to 1 GiB
+   of one customer's credit, valid for 5 minutes. It renews at half used.
+2. **Relay.** Every write takes its bytes from the lease first, so a customer
+   stops at zero credit instead of going below it.
+3. **Report.** Every 10 s the gateway sends each session's *total so far*
+   (`POST /v1/internal/relay/usage`). Repeated reports change nothing and a
+   lost one is covered by the next.
+4. **Book.** After each hour a worker in the control plane turns each
+   customer and node pair's usage into one ledger group: debit
+   `ent:<customer id>`, credit the node owner, credit `platform_revenue`.
+
+| Situation | What happens |
+|---|---|
+| Credit runs out | Open connections are cut and new ones get `402`. After a top-up, traffic flows again within 5 s |
+| Daily limit reached | `429` until midnight in Lagos |
+| Customer rejected | `403`, and open connections stop within minutes, when the lease is renewed |
+| Gateway crashes | At most the last 10 s of traffic goes uncharged. Its credit frees itself after 5 minutes and its sessions close after 10 |
+| Control plane is down | Traffic continues on the lease already held, for at most 5 minutes, and is reported afterwards |
+| Booking runs twice, or in two control planes | Each usage row is booked once: it is locked and marked, and its ledger reference is unique |
+| Bytes arrive for an hour already booked | They start a new row; a booked row never changes |
+| Less than NGN 1 of traffic in an hour | It waits and is added to the pair's next hour, so rounding never gives small requests away. It counts against credit meanwhile |
+| Price changes | Traffic is charged at the price its lease was granted at |
+
+- **Using your own node always loses money.** The control plane refuses to
+  start unless the customer price is above the node's share.
+- **Owners see unbooked earnings as "On the way"** in the wallet. They can't
+  be withdrawn until they are booked.
+- **`make reconcile` checks** that every reported byte is in usage exactly
+  once, that every booking matches its usage row, and that booking isn't
+  running late.
+
+**Upgrading.** Stop the old gateway, upgrade the control plane (migration
+000007), then start the new gateway. The old gateway does not check credit,
+and the new one refuses all traffic without the new control plane. Customers
+without credit get `402` from then on, so record their top-ups first.
+Rolling the migration back keeps the usage records.
+
 ## Money-movement guarantees (Phase 1)
 
 All of these are covered by database integration tests in
-`control-plane/store_integration_test.go` (run in CI against a real
+`control-plane/*_integration_test.go` (run in CI against a real
 Postgres) and by section 11 of `scripts/backend-test.sh`:
 
-- **A session is credited at most once.** Finalize locks the session row,
-  only finalizes an `open`/`active` session, and books the earning in the
-  same transaction; a replay returns `409` and credits nothing. A unique
-  index on `(reference_type, reference_id, account_id, direction)` backs
+- **Every byte is booked at most once.** Only the increase of a session's
+  total counts, taken under a lock on the session row, and each usage row is
+  booked once. A unique index on `(reference_type, reference_id, account_id, direction)` backs
   this up for every ledger booking.
 - **One gateway connection per session token.** Validation atomically
   claims the session (`open → active`); a second connection is refused.
 - **Earnings use integer arithmetic** (`EARNING_RATE_MINOR_PER_GIB`,
   default 40000 = NGN 400/GiB, rounding down). A 0-byte session earns
-  nothing (previously it earned a 1-unit minimum).
+  nothing.
 - **No overdrafts.** Every balance check and debit runs in one transaction
   under a per-account advisory lock.
 - **Payouts are persisted and idempotent.** `payout_requests` lives in
@@ -215,8 +253,9 @@ Postgres) and by section 11 of `scripts/backend-test.sh`:
 - **Reconciliation.** `make reconcile` (or `GET /v1/admin/reconciliation`)
   checks that entry groups balance, every payout has its reservation,
   failed payouts are reversed, successful ones settled, no payout is both,
-  no session is credited twice, no wallet or customer is negative, every
-  top-up is credited exactly once and every checkpoint matches the history.
+  no usage is booked twice or wrongly, no wallet or customer is negative,
+  every top-up is credited exactly once and every checkpoint matches the
+  history.
 
 ## Authentication
 
@@ -229,7 +268,7 @@ mechanisms, each matched to what's actually asking:
 | End users (people sharing bandwidth) | Phone-based OTP login → signed token (`control-plane/auth.go`) | Node registration, wallet balance, ledger history, payout requests |
 | Enterprise clients (bandwidth buyers) | Their own API key, issued once at registration | Session creation — the enterprise id is *resolved from the key*, never trusted from a request body |
 | Platform operators | `ADMIN_API_KEY` | KYB approve/reject, node/session listing, unfiltered payout listing |
-| Backend services (gateway, payout-engine) | Shared `INTERNAL_SERVICE_KEY` | Node login, relay sessions, finalize, egress policy, ledger reserve/reverse |
+| Backend services (gateway, payout-engine) | Shared `INTERNAL_SERVICE_KEY` | Node login, relay sessions, usage reports, egress policy, ledger reserve/reverse |
 | Nodes | Ed25519 device key, registered by the owner | Opening a tunnel to the gateway |
 
 The user token is a hand-rolled but standard-shaped HS256 JWT
@@ -288,8 +327,8 @@ exists. That is deliberate.
 | User tokens | Claims now include `iss`, `aud`, `sub`, `jti`, `orig_iat`; TTL 12 h (`USER_TOKEN_TTL`). `POST /v1/auth/refresh` rotates a token (old one revoked) up to `USER_MAX_SESSION_AGE` (30 days) after login. `POST /v1/auth/logout` and `/v1/auth/logout-all` revoke server-side. The payout engine checks `iss`/`aud` locally and asks the control plane (`/v1/internal/auth/introspect`) before any payout action, failing closed. | Backend suite (refresh, logout honoured by both services) + Node tests |
 | Enterprise sign-up | Name/use-case validated (400), 10 sign-ups per IP per hour. | Backend suite + DB integration test |
 | HTTP surface | Method-specific routes (405 on the wrong method), 64 KiB body limit, server read/write/idle timeouts, panic recovery, `Cache-Control: no-store`, and a CORS allowlist (`CORS_ALLOWED_ORIGINS`, default: the three local frontends) instead of `*`. | Go unit tests + backend suite |
-| Fraud service | `/score` requires the internal service key (constant-time compare), validates input (400), caps body size, and refuses to start outside dev without a strong key. Scoring stays fail-open for finalization. | pytest + backend suite |
-| Gateway | 10 s handshake deadline, 60 s idle timeout, per-session byte cap (`GATEWAY_MAX_SESSION_BYTES`, 10 GiB, bytes past the cap are never credited), frame size limits, and caps on customer connections (`GATEWAY_MAX_CONNS`) and nodes (`GATEWAY_MAX_NODES`). | Go unit tests |
+| Fraud service | `/score` requires the internal service key (constant-time compare), validates input (400), caps body size, and refuses to start outside dev without a strong key. Scoring stays fail-open. | pytest + backend suite |
+| Gateway | 10 s handshake deadline, 60 s idle timeout, per-session byte cap (`GATEWAY_MAX_SESSION_BYTES`, 10 GiB, no bytes pass the cap), frame size limits, and caps on customer connections (`GATEWAY_MAX_CONNS`) and nodes (`GATEWAY_MAX_NODES`). | Go unit tests |
 
 Still open and planned for milestone 3c: user ids are still phone numbers
 (opaque `usr_…` ids are planned).
@@ -313,7 +352,7 @@ client) and Node 20+ (for the browser suite).
 make env certs   # generate .env (random secrets, APP_ENV=dev) and the demo TLS cert
 make up          # build all images, run migrations, start everything, wait for healthchecks
 make test-unit   # Go/Node/Python unit tests (no stack needed)
-make test-e2e    # backend suite (78 assertions, needs internet access) + browser suite (26 assertions)
+make test-e2e    # backend suite (83 assertions, needs internet access) + browser suite (28 assertions)
 make schema-check
 make down        # or `make clean` to also drop the database volume
 ```
@@ -432,16 +471,21 @@ cd client/rust-relay
 NODE_PHONE_NUMBER="$PHONE" ./target/release/rust-relay &
 cd ../..
 
+# Give the customer credit: NGN 5,000, in kobo
+curl -X POST localhost:8080/v1/admin/enterprise/$ENT_ID/topup \
+  -H "Authorization: Bearer $ADMIN_API_KEY" \
+  -d '{"AmountMinorUnits":500000,"BankReference":"DEMO-0001"}'
+
 # Browse through it as the customer. The API key is the proxy username:
 curl -x https://localhost:8443 --proxy-cacert gateway/gateway-cert.pem \
   --proxy-user "$ENT_API_KEY:" https://example.com
 ```
 
-A session's bytes are credited `GATEWAY_SESSION_LINGER` (default 60 s)
-after its last connection ends. Then refresh the Wallet dashboard (sign in
-with the same phone number) and the Admin console's Sessions tab, which
-also shows the ML fraud score. Small requests earn less than one kobo and
-round down to nothing, so download a few MB to see a balance. Use the
+Within 10 seconds the wallet dashboard (sign in with the same phone number)
+shows the earnings as "On the way", and they reach the balance after the hour
+ends (`USAGE_BOOKING_PERIOD`; 5 s in the `.env` that `make env` writes).
+Download a few MB: less than NGN 1 of traffic waits for more. The Admin
+console's Sessions tab also shows the ML fraud score. Use the
 wallet's "Redeem" buttons to trigger a real payout-engine call (mock VTU
 provider unless you've set `VTPASS_API_KEY`/`VTPASS_SECRET_KEY`; see
 `.env.example`).
@@ -614,9 +658,8 @@ or "the right API calls return the right JSON."
   credentials available here.
 - **No SMS delivery** — outside `APP_ENV=dev` login is impossible until
   Twilio is wired in (Phase 3).
-- **Customers are not charged for traffic yet** (milestone 3b-2; top-ups
-  and balances exist), and the
-  other limits listed under "The relay (Phase 3a)".
+- **Real prices are not set**, and a wrong top-up can't be corrected yet.
+  See also the limits listed under "The relay (Phase 3a)".
 - No OS-level sandboxing of the node and no threat-intel feed for the
   domain denylist — specified in `docs/bandwidth-monetization-blueprint.md` §2,
   not implemented in this pass.
@@ -630,8 +673,8 @@ or "the right API calls return the right JSON."
 1. Update the Android and iOS clients for the new auth flow (OTP login,
    enterprise-keyed sessions) — they're the one piece of client code not
    yet consistent with how the Rust client and web frontends now work.
-2. The rest of Phase 3, per its design doc: charging customers for traffic (3b-2), opaque
-   user ids and Twilio SMS (3c), the deployment pipeline (3d).
+2. The rest of Phase 3, per its design doc: opaque user ids and Twilio SMS (3c),
+   the deployment pipeline (3d).
 3. Get real VTpass sandbox credentials and verify `payout-engine/providers/vtpass.js`
    against the actual API before considering VTU wiring done, not just code-complete.
 4. Decide whether to invest in wiring WireGuard into the real transport now

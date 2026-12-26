@@ -18,6 +18,7 @@ function bindActions(actions){
 }
 
 // Kobo to naira with thousands separators, in integer arithmetic.
+function fmtGiB(bytes){ return ((Number(bytes) || 0) / 2**30).toFixed(2) + ' GiB'; }
 function fmtMoney(minorUnits){
   const n = Number(minorUnits) || 0, abs = Math.abs(n);
   return (n < 0 ? '-' : '') + '₦' + Math.floor(abs/100).toLocaleString('en-US') + '.' + String(abs%100).padStart(2, '0');
@@ -92,7 +93,8 @@ async function renderConsole(){
   }
 
   document.getElementById('c-name').textContent = c.CompanyName;
-  document.getElementById('c-tier').textContent = (c.RateLimitGBDay || 5) + ' GB/day (' + (c.Tier || 'trial') + ')';
+  document.getElementById('c-tier').textContent = c.RateLimitGBDay + ' GiB/day';
+  document.getElementById('c-used').textContent = fmtGiB(c.UsedTodayBytes);
   document.getElementById('c-credit').textContent = fmtMoney(c.CreditMinorUnits);
   document.getElementById('c-apikey').textContent = c.KYBStatus === 'approved' ? apiKey : 'sk_test_•••• (inactive until approved)';
   document.getElementById('c-curl').textContent =

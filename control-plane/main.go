@@ -29,6 +29,12 @@ func main() {
 	}
 	mustValidateConfig()
 	warnDemoSecrets()
+	if err := checkPrices(customerPriceMinorPerGiB, earningRateMinorPerGiB); err != nil {
+		log.Fatalf("FATAL: %v", err)
+	}
+	if os.Getenv("CUSTOMER_PRICE_MINOR_PER_GIB") == "" {
+		log.Printf("WARNING: CUSTOMER_PRICE_MINOR_PER_GIB not set: customers are charged the placeholder of %d kobo per GiB", customerPriceMinorPerGiB)
+	}
 	store = NewStore()
 
 	mux := http.NewServeMux()
@@ -80,11 +86,12 @@ func main() {
 
 	// --- Internal service-to-service (Bearer: INTERNAL_SERVICE_KEY) ---
 	mux.HandleFunc("POST /v1/sessions/validate", requireInternalService(handleValidateSession)) // legacy; the relay claims its sessions in relay/sessions
-	mux.HandleFunc("POST /v1/sessions/finalize", requireInternalService(handleFinalizeSession)) // called by the gateway
+	mux.HandleFunc("POST /v1/sessions/finalize", requireInternalService(handleFinalizeSession)) // legacy; the relay ends its sessions in relay/usage
 	mux.HandleFunc("POST /v1/internal/nodes/authenticate", requireInternalService(handleAuthenticateNode))
 	mux.HandleFunc("POST /v1/internal/nodes/heartbeat", requireInternalService(handleNodeHeartbeat))
 	mux.HandleFunc("POST /v1/internal/relay/authorize", requireInternalService(handleRelayAuthorize))
 	mux.HandleFunc("POST /v1/internal/relay/sessions", requireInternalService(handleOpenRelaySession))
+	mux.HandleFunc("POST /v1/internal/relay/usage", requireInternalService(handleRelayUsage))
 	mux.HandleFunc("GET /v1/internal/egress-policy", requireInternalService(handleEgressPolicy))
 	mux.HandleFunc("POST /v1/ledger/reserve", requireInternalService(handleLedgerReserve)) // legacy
 	mux.HandleFunc("POST /v1/ledger/reverse", requireInternalService(handleLedgerReverse)) // legacy; payouts now use the endpoints below
@@ -108,6 +115,7 @@ func main() {
 	log.Printf("control-plane listening on %s", srv.Addr)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	go store.runWorker(ctx)
 	if err := serveUntil(ctx, srv, 25*time.Second); err != nil {
 		log.Fatal(err)
 	}
@@ -358,7 +366,13 @@ func handleWallet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 503, map[string]string{"error": "balance temporarily unavailable"})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"user_id": authedUserID, "balance_minor_units": bal, "currency": "NGN"})
+	pending, err := store.PendingEarnings(authedUserID)
+	if err != nil {
+		log.Printf("pending earnings failed: %v", err)
+		writeJSON(w, 503, map[string]string{"error": "balance temporarily unavailable"})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"user_id": authedUserID, "balance_minor_units": bal, "pending_minor_units": pending, "currency": "NGN"})
 }
 
 func handleLedgerHistory(w http.ResponseWriter, r *http.Request) {
@@ -484,18 +498,20 @@ func handleFinalizeSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	credited, err := store.FinalizeSession(req.SessionID, req.GatewayConfirmedBytes, req.ClientReportedBytes)
+	err := store.FinalizeSession(req.SessionID, req.GatewayConfirmedBytes, req.ClientReportedBytes)
 	switch {
 	case errors.Is(err, errUnknownSession):
 		writeJSON(w, 404, map[string]string{"error": err.Error()})
+	case errors.Is(err, errValidation):
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
 	case errors.Is(err, errSessionAlreadyFinalized):
-		// Idempotent: a retried finalize is acknowledged, never re-credited.
+		// Idempotent: a retried finalize is acknowledged and counts nothing.
 		writeJSON(w, 409, map[string]string{"status": "already_finalized"})
 	case err != nil:
 		log.Printf("finalize %s failed: %v", req.SessionID, err)
 		writeJSON(w, 500, map[string]string{"error": "finalize failed"})
 	default:
-		writeJSON(w, 200, map[string]any{"status": "finalized", "credited_minor_units": credited})
+		writeJSON(w, 200, map[string]string{"status": "finalized"})
 	}
 }
 

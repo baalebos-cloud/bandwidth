@@ -41,7 +41,7 @@ func testStore(t *testing.T) *Store {
 	return &Store{db: db}
 }
 
-// fundedUser creates a user with a node and one finalized session that
+// fundedUser creates a user with a node and one booked session that
 // earned `earn` minor units, and returns the user id.
 func fundedUser(t *testing.T, s *Store, earnGiB uint64) (userID, nodeID string) {
 	t.Helper()
@@ -56,9 +56,10 @@ func fundedUser(t *testing.T, s *Store, earnGiB uint64) (userID, nodeID string) 
 	nodeID = node.ID
 	if earnGiB > 0 {
 		sess := newApprovedSession(t, s, nodeID)
-		if _, err := s.FinalizeSession(sess, earnGiB*bytesPerGiB, earnGiB*bytesPerGiB); err != nil {
+		if err := s.FinalizeSession(sess, earnGiB*bytesPerGiB, earnGiB*bytesPerGiB); err != nil {
 			t.Fatal(err)
 		}
+		bookAll(t, s)
 	}
 	return userID, nodeID
 }
@@ -72,13 +73,14 @@ func mustRegisterEnterprise(t *testing.T, s *Store, name string) *EnterpriseClie
 	return ent
 }
 
+// newApprovedSession opens a session for a new customer with ample credit.
 func newApprovedSession(t *testing.T, s *Store, nodeID string) string {
 	t.Helper()
-	ent := mustRegisterEnterprise(t, s, "Test Co "+randomHex(3))
-	if err := s.ApproveEnterpriseClient(ent.ID); err != nil {
+	customer := approvedCustomer(t, s)
+	if _, err := s.TopUpCustomer(customer, 100_000_000, "TEST-"+randomHex(8), ""); err != nil {
 		t.Fatal(err)
 	}
-	sess, err := s.CreateSession(nodeID, ent.ID)
+	sess, err := s.CreateSession(nodeID, customer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +99,7 @@ func TestFinalizeIsIdempotentUnderConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := s.FinalizeSession(sessionID, bytesPerGiB, bytesPerGiB)
+			err := s.FinalizeSession(sessionID, bytesPerGiB, bytesPerGiB)
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
@@ -114,6 +116,7 @@ func TestFinalizeIsIdempotentUnderConcurrency(t *testing.T) {
 	if okCount != 1 || dupCount != 9 {
 		t.Fatalf("want 1 finalize + 9 already-finalized, got %d + %d", okCount, dupCount)
 	}
+	bookAll(t, s)
 	if got, want := mustBalance(t, s, userID), int64(earningRateMinorPerGiB); got != want {
 		t.Fatalf("balance %d, want exactly one credit of %d", got, want)
 	}
@@ -122,9 +125,10 @@ func TestFinalizeIsIdempotentUnderConcurrency(t *testing.T) {
 func TestZeroByteSessionCreditsNothing(t *testing.T) {
 	s := testStore(t)
 	userID, nodeID := fundedUser(t, s, 0)
-	credited, err := s.FinalizeSession(newApprovedSession(t, s, nodeID), 0, 0)
-	if err != nil || credited != 0 || mustBalance(t, s, userID) != 0 {
-		t.Fatalf("credited=%d err=%v balance=%d; a 0-byte session must earn nothing", credited, err, mustBalance(t, s, userID))
+	err := s.FinalizeSession(newApprovedSession(t, s, nodeID), 0, 0)
+	bookAll(t, s)
+	if err != nil || mustBalance(t, s, userID) != 0 {
+		t.Fatalf("err=%v balance=%d; a 0-byte session must earn nothing", err, mustBalance(t, s, userID))
 	}
 }
 

@@ -30,6 +30,7 @@ type ingress struct {
 	cp       *controlPlane
 	reg      *registry
 	sessions *sessionManager
+	meter    *meter
 	auth     *authCache
 	audit    *slog.Logger
 
@@ -215,7 +216,7 @@ func (in *ingress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Read through the server's buffer: a client may send its first bytes
 	// together with the CONNECT.
-	rec.up, rec.down, rec.result = relay(in.ctx, client, buffered.Reader, c.stream, c.session.count, in.idleTimeout, in.maxStreamAge)
+	rec.up, rec.down, rec.result = relay(in.ctx, client, buffered.Reader, c.stream, in.meter, c.session, in.idleTimeout, in.maxStreamAge)
 }
 
 // connection is a target reached through a node, with its reservations.
@@ -229,15 +230,40 @@ type connection struct {
 func (c *connection) close() {
 	c.stream.Close()
 	c.in.sessions.release(c.session)
+	c.in.meter.drop(c.session.customer)
 	c.in.reg.done(c.node)
 }
 
 const maxNodeAttempts = 3
 
+func refusalStatus(err error) int {
+	switch err {
+	case errNoCredit:
+		return http.StatusPaymentRequired
+	case errDailyLimit:
+		return http.StatusTooManyRequests
+	case errNotApproved:
+		return http.StatusForbidden
+	}
+	return http.StatusServiceUnavailable
+}
+
 // connect picks a node and has it dial the target. If the node itself is
 // the problem (gone, busy, no longer eligible) another one is tried; if
 // the target is the problem the customer gets that answer.
 func (in *ingress) connect(enterpriseID string, user proxyUser, host string, port uint16) (*connection, int, string) {
+	// Credit comes first: nothing is set up for a customer who can't pay.
+	cust, err := in.meter.admit(in.ctx, enterpriseID)
+	if err != nil {
+		return nil, refusalStatus(err), err.Error()
+	}
+	connected := false
+	defer func() {
+		if !connected {
+			in.meter.drop(cust)
+		}
+	}()
+
 	stickyKey := ""
 	if user.session != "" {
 		stickyKey = enterpriseID + "/" + strings.ToLower(user.country) + "/" + user.session
@@ -251,7 +277,7 @@ func (in *ingress) connect(enterpriseID string, user proxyUser, host string, por
 		tried = append(tried, n)
 		// The session comes first: nothing leaves a node for a customer
 		// the control plane has not cleared to use that node.
-		sess, err := in.sessions.acquire(enterpriseID, user.apiKey, n.id)
+		sess, err := in.sessions.acquire(cust, user.apiKey, n.id)
 		if err != nil {
 			in.reg.done(n)
 			switch {
@@ -265,6 +291,7 @@ func (in *ingress) connect(enterpriseID string, user proxyUser, host string, por
 		}
 		stream, code, err := n.dial(host, port, in.dialTimeout)
 		if err == nil && code == "" {
+			connected = true
 			return &connection{in, n, sess, stream}, 0, ""
 		}
 		in.sessions.release(sess)
@@ -290,29 +317,33 @@ func (in *ingress) connect(enterpriseID string, user proxyUser, host string, por
 }
 
 // relay copies bytes both ways until both sides are finished, one fails,
-// nothing moves for idle, maxAge passes, the session is at its byte cap or
-// ctx ends. A byte is counted only once it has been handed on: to the node
-// for uploads, to the customer for downloads. So data a node invents after
-// the customer has gone is never paid for.
-func relay(ctx context.Context, client net.Conn, clientR io.Reader, stream net.Conn, count func(int) bool, idle, maxAge time.Duration) (up, down uint64, reason string) {
+// nothing moves for idle, maxAge passes, the session is at its byte cap, the
+// customer's credit runs out or ctx ends. A byte is counted only once it has
+// been handed on: to the node for uploads, to the customer for downloads. So
+// data a node invents after the customer has gone is never paid for.
+func relay(ctx context.Context, client net.Conn, clientR io.Reader, stream net.Conn, m *meter, sess *relaySession, idle, maxAge time.Duration) (up, down uint64, reason string) {
 	var lastActive atomic.Int64
 	touch := func() { lastActive.Store(time.Now().UnixNano()) }
 	touch()
 
-	errCap := errors.New("session byte cap reached")
+	stop := make(chan struct{}) // closed when the connection is over
 	pipe := func(dst net.Conn, src io.Reader, total *uint64) error {
 		buf := make([]byte, 32*1024)
 		for {
 			nr, rerr := src.Read(buf)
-			if nr > 0 {
-				touch()
-				nw, werr := dst.Write(buf[:nr])
-				*total += uint64(nw)
-				if more := count(nw); werr != nil {
-					return werr
-				} else if !more {
-					return errCap
+			touch()
+			for sent := 0; sent < nr; {
+				n, err := m.reserve(stop, sess, nr-sent)
+				if err != nil {
+					return refused{err}
 				}
+				nw, err := dst.Write(buf[sent : sent+n])
+				m.settle(sess, n, nw)
+				*total += uint64(nw)
+				if err != nil {
+					return err
+				}
+				sent += nw
 				touch()
 			}
 			if errors.Is(rerr, io.EOF) {
@@ -331,11 +362,12 @@ func relay(ctx context.Context, client net.Conn, clientR io.Reader, stream net.C
 	results := make(chan string, 2)
 	run := func(dst net.Conn, src io.Reader, total *uint64, failed string) {
 		defer wg.Done()
+		var r refused
 		switch err := pipe(dst, src, total); {
 		case err == nil:
 			results <- ""
-		case errors.Is(err, errCap):
-			results <- err.Error()
+		case errors.As(err, &r):
+			results <- r.Error()
 		default:
 			results <- failed
 		}
@@ -363,6 +395,7 @@ func relay(ctx context.Context, client net.Conn, clientR io.Reader, stream net.C
 		}
 	}
 	// Unblock whichever copy is still running before reading the totals.
+	close(stop)
 	past := time.Unix(1, 0)
 	client.SetDeadline(past)
 	stream.SetDeadline(past)
@@ -374,6 +407,9 @@ func relay(ctx context.Context, client net.Conn, clientR io.Reader, stream net.C
 	}
 	return up, down, reason
 }
+
+// refused marks an error as our own decision to stop, not a failed copy.
+type refused struct{ error }
 
 // auditRecord is one line per customer connection, kept for abuse
 // investigations. It never contains the API key.

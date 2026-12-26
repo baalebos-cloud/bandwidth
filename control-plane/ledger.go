@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"math/bits"
 	"sort"
 	"strconv"
@@ -49,12 +50,13 @@ const bytesPerGiB = 1 << 30
 // earningRateMinorPerGiB is what a node owner earns per GiB the gateway
 // confirmed, in minor units (kobo). Default 40000 = NGN 400/GiB, the same
 // effective rate as the original float formula (40 * 1000 per GB).
-var earningRateMinorPerGiB = mustParseRate(envOr("EARNING_RATE_MINOR_PER_GIB", "40000"))
+var earningRateMinorPerGiB = mustParseRate("EARNING_RATE_MINOR_PER_GIB", "40000")
 
-func mustParseRate(s string) uint64 {
+func mustParseRate(name, def string) uint64 {
+	s := envOr(name, def)
 	v, err := strconv.ParseUint(s, 10, 64)
-	if err != nil || v == 0 {
-		panic(fmt.Sprintf("EARNING_RATE_MINOR_PER_GIB must be a positive integer, got %q", s))
+	if err != nil || v == 0 || v > math.MaxInt64 {
+		panic(fmt.Sprintf("%s must be a positive integer, got %q", name, s))
 	}
 	return v
 }
@@ -81,6 +83,22 @@ func creditForBytes(gatewayBytes, ratePerGiB uint64) int64 {
 func lockAccount(tx *sql.Tx, accountID string) error {
 	_, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "ledger:"+accountID)
 	return err
+}
+
+// lockAccounts locks every wallet and customer account given, always in the
+// same order so two bookings can't deadlock. Platform accounts are skipped.
+func lockAccounts(tx *sql.Tx, accounts ...string) error {
+	accounts = append([]string(nil), accounts...)
+	sort.Strings(accounts)
+	for _, a := range accounts {
+		if isPlatformAccount(a) {
+			continue
+		}
+		if err := lockAccount(tx, a); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkpointAfterEntries is how many entries an account may collect after
@@ -123,7 +141,7 @@ func readAccount(q rowQuerier, accountID string) (st accountState, err error) {
 //
 // Entry ids are handed out before commit, so a checkpoint is only correct if
 // no other transaction can still commit an older entry for the account. The
-// lock guarantees that, because bookPair takes it for every booking.
+// lock guarantees that, because bookGroup takes it for every booking.
 func balanceTx(tx *sql.Tx, accountID string) (int64, error) {
 	st, err := readAccount(tx, accountID)
 	if err != nil {
@@ -150,36 +168,59 @@ type ledgerLeg struct {
 	account, accountType string
 }
 
-// bookPair writes one balanced entry group: amount debited from `debit`
-// and credited to `credit`, both tagged with the same reference. The
-// unique index on (reference_type, reference_id, account_id, direction)
-// turns a replay into errDuplicateBooking instead of a second booking.
-//
-// It locks the wallet or customer account on either side itself, so no
-// booking can slip past a checkpoint (see balanceTx). The lock is
-// re-entrant: callers that check a balance first already hold it.
+type entry struct {
+	leg       ledgerLeg
+	direction string
+	amount    int64
+}
+
+// bookPair moves an amount from one account to another; see bookGroup.
 func bookPair(tx *sql.Tx, debit, credit ledgerLeg, amount int64, referenceType, referenceID string) error {
 	if amount <= 0 {
 		return errInvalidAmount
 	}
-	accounts := []string{debit.account, credit.account}
-	sort.Strings(accounts) // one fixed order, so two bookings can't deadlock
-	for _, a := range accounts {
-		if isPlatformAccount(a) {
-			continue
+	return bookGroup(tx, referenceType, referenceID, entry{debit, "debit", amount}, entry{credit, "credit", amount})
+}
+
+// bookGroup writes one balanced entry group, all tagged with the same
+// reference. Entries of zero are left out. The unique index on
+// (reference_type, reference_id, account_id, direction) turns a replay into
+// errDuplicateBooking instead of a second booking.
+//
+// It locks every wallet or customer account involved itself, so no booking
+// can slip past a checkpoint (see balanceTx). The lock is re-entrant:
+// callers that check a balance first already hold it.
+func bookGroup(tx *sql.Tx, referenceType, referenceID string, entries ...entry) error {
+	var sum int64
+	var accounts []string
+	for _, e := range entries {
+		if e.amount < 0 {
+			return errInvalidAmount
 		}
-		if err := lockAccount(tx, a); err != nil {
-			return err
+		if e.direction == "credit" {
+			sum += e.amount
+		} else {
+			sum -= e.amount
 		}
+		accounts = append(accounts, e.leg.account)
+	}
+	if sum != 0 {
+		return fmt.Errorf("unbalanced booking %s %s", referenceType, referenceID)
+	}
+	if err := lockAccounts(tx, accounts...); err != nil {
+		return err
 	}
 	groupID := randomHex(16)
-	const q = `INSERT INTO ledger_entries (entry_group_id, account_id, account_type, direction, amount_minor_units, currency, reference_type, reference_id)
-	           VALUES ($1, $2, $3, $4, $5, 'NGN', $6, $7)`
-	if _, err := tx.Exec(q, groupID, debit.account, debit.accountType, "debit", amount, referenceType, referenceID); err != nil {
-		return mapLedgerErr(err)
-	}
-	if _, err := tx.Exec(q, groupID, credit.account, credit.accountType, "credit", amount, referenceType, referenceID); err != nil {
-		return mapLedgerErr(err)
+	for _, e := range entries {
+		if e.amount == 0 {
+			continue
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO ledger_entries (entry_group_id, account_id, account_type, direction, amount_minor_units, currency, reference_type, reference_id)
+			 VALUES ($1, $2, $3, $4, $5, 'NGN', $6, $7)`,
+			groupID, e.leg.account, e.leg.accountType, e.direction, e.amount, referenceType, referenceID); err != nil {
+			return mapLedgerErr(err)
+		}
 	}
 	return nil
 }

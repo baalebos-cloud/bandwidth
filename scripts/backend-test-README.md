@@ -1,6 +1,6 @@
 # Backend test suite
 
-`backend-test.sh` runs 78 real assertions against the live backend stack
+`backend-test.sh` runs 83 real assertions against the live backend stack
 — no mocking, real HTTP calls to real running services. It's the
 backend-side counterpart to `frontend/tests/ui-test.js` (which drives a
 real browser against the frontends).
@@ -16,7 +16,9 @@ real browser against the frontends).
 - Wallet ownership enforcement (own wallet vs. someone else's)
 - The live relay: a Rust node opens a tunnel, a 4 MB file is downloaded
   from a public site through proxy and node, its checksum is compared and
-  the owner's credit is checked against its size. Also unsafe targets,
+  the owner's earnings and the customer's charge are checked against its
+  size. A customer with NGN 1 of credit is cut off after about 1 MB. Also
+  unsafe targets,
   bad credentials, and a node pushing bytes to farm earnings. This section
   needs internet access; `RELAY_TEST_URL` and `RELAY_TEST_SHA1` point it at
   another file
@@ -35,6 +37,9 @@ exported (see the main README's "Running it" section). Then:
 ```bash
 ADMIN_API_KEY=<your admin key> bash scripts/backend-test.sh
 ```
+
+The suite waits up to 90 s for bookings, so the stack needs a short
+`USAGE_BOOKING_PERIOD` (`make env` writes 5 s; the default is an hour).
 
 Exits 0 with all passes, 1 with a summary of any failures.
 

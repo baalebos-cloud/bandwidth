@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
     direction VARCHAR(6) NOT NULL CHECK (direction IN ('debit','credit')),
     amount_minor_units BIGINT NOT NULL CHECK (amount_minor_units > 0),
     currency CHAR(3) NOT NULL DEFAULT 'NGN',
-    reference_type VARCHAR(30) NOT NULL, -- bandwidth_earning, payout, payout_reversal, payout_settlement, customer_topup
+    reference_type VARCHAR(30) NOT NULL, -- bandwidth_earning, payout, payout_reversal, payout_settlement, customer_topup, usage (bandwidth_earning: before 3b-2)
     reference_id TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -111,15 +111,49 @@ CREATE TABLE IF NOT EXISTS bandwidth_sessions (
     gateway_confirmed_bytes BIGINT NOT NULL DEFAULT 0, -- source of truth for payment
     client_reported_bytes BIGINT,                       -- diagnostic / fraud signal only
     dest_category VARCHAR(30),
-    status VARCHAR(20) NOT NULL DEFAULT 'open', -- open -> active (claimed by one gateway connection) -> finalized
+    status VARCHAR(20) NOT NULL DEFAULT 'open', -- open -> active (claimed by the gateway) -> finalized
     ml_fraud_score NUMERIC(6,5),   -- 0.0 (looks fine) to 1.0 (high risk), from the fraud-scoring service
     ml_fraud_flag BOOLEAN NOT NULL DEFAULT false,
     claimed_at TIMESTAMPTZ,
-    credited_minor_units BIGINT
+    credited_minor_units BIGINT,  -- only sessions from before 3b-2; now see usage_hourly
+    last_report_at TIMESTAMPTZ    -- last usage report from the gateway
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_started ON bandwidth_sessions (started_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_enterprise ON bandwidth_sessions (enterprise_client_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_node ON bandwidth_sessions (node_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_active ON bandwidth_sessions (session_id) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_sessions_unscored ON bandwidth_sessions (ended_at) WHERE status = 'finalized' AND ml_fraud_score IS NULL;
+
+-- Bytes per customer, node and booking period (an hour by default), with the
+-- prices that applied. Each row is booked once and never changes after that.
+CREATE TABLE IF NOT EXISTS usage_hourly (
+    id BIGSERIAL PRIMARY KEY,
+    enterprise_client_id UUID NOT NULL REFERENCES enterprise_clients(id),
+    node_id UUID NOT NULL REFERENCES nodes(id),
+    hour TIMESTAMPTZ NOT NULL,
+    customer_price BIGINT NOT NULL,
+    node_price BIGINT NOT NULL,
+    bytes BIGINT NOT NULL CHECK (bytes >= 0),
+    booked_at TIMESTAMPTZ,
+    charged_minor_units BIGINT,
+    earned_minor_units BIGINT,
+    CHECK (customer_price > node_price AND node_price > 0)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_usage_open ON usage_hourly
+    (enterprise_client_id, node_id, hour, customer_price, node_price) WHERE booked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_usage_enterprise ON usage_hourly (enterprise_client_id, hour);
+CREATE INDEX IF NOT EXISTS idx_usage_node_open ON usage_hourly (node_id) WHERE booked_at IS NULL;
+
+-- Credit set aside for one customer on one gateway process.
+CREATE TABLE IF NOT EXISTS credit_leases (
+    enterprise_client_id UUID NOT NULL REFERENCES enterprise_clients(id),
+    gateway_id VARCHAR(64) NOT NULL,
+    unused_bytes BIGINT NOT NULL CHECK (unused_bytes >= 0),
+    customer_price BIGINT NOT NULL,
+    node_price BIGINT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (enterprise_client_id, gateway_id)
+);
 
 -- Every call to the fraud-scoring service is logged here, independent of
 -- bandwidth_sessions, so the model's behavior is auditable even if a

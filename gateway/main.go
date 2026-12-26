@@ -8,9 +8,10 @@
 //  1. No bytes get relayed for a session the control plane hasn't
 //     explicitly issued (which itself required enterprise KYB approval
 //     and node eligibility; see control-plane/store.go CreateSession).
-//  2. The byte count that gets paid out is the one THIS process measures
-//     on traffic a customer asked for, never anything a node claims or
-//     sends on its own (session.go).
+//  2. The byte count that gets charged and paid out is the one THIS process
+//     measures on traffic a customer asked for, never anything a node
+//     claims or sends on its own, and never more than the customer has
+//     credit for (meter.go).
 package main
 
 import (
@@ -20,6 +21,7 @@ import (
 	"flag"
 	"log"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -88,6 +90,7 @@ var (
 	sessionLinger     = envDuration("GATEWAY_SESSION_LINGER", 60*time.Second)
 	sessionMaxAge     = envDuration("GATEWAY_SESSION_MAX_AGE", 30*time.Minute)
 	authCacheTTL      = envDuration("GATEWAY_AUTH_CACHE_TTL", 30*time.Second)
+	reportInterval    = envDuration("GATEWAY_REPORT_INTERVAL", 10*time.Second)
 	syncInterval      = envDuration("GATEWAY_SYNC_INTERVAL", 30*time.Second)
 	maxSessionBytes   = envUint("GATEWAY_MAX_SESSION_BYTES", 10<<30) // 10 GiB
 	maxConns          = int(envUint("GATEWAY_MAX_CONNS", 1000))      // customer connections
@@ -100,6 +103,10 @@ var (
 // maxTunnelStreams is below yamux's backlog of 256 unacknowledged streams,
 // past which opening one would block.
 const maxTunnelStreams = 200
+
+// A crash loses up to one interval of unreported traffic, and the control
+// plane closes sessions it hasn't heard about for 10 minutes.
+const maxReportInterval = time.Minute
 
 // The stream window is how much a node may send on one connection before the
 // customer has taken it, so it caps download speed at window / round trip.
@@ -200,6 +207,12 @@ func main() {
 	if streamWindow < minStreamWindow || streamWindow > maxStreamWindow {
 		log.Fatalf("GATEWAY_STREAM_WINDOW must be between %d and %d bytes", minStreamWindow, maxStreamWindow)
 	}
+	if reportInterval > maxReportInterval {
+		log.Fatalf("GATEWAY_REPORT_INTERVAL must be at most %v", maxReportInterval)
+	}
+	if maxSessionBytes > math.MaxInt64 {
+		log.Fatal("GATEWAY_MAX_SESSION_BYTES is too large")
+	}
 	cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
 	if err != nil {
 		log.Fatalf("failed to load TLS cert (run scripts/gen-cert.sh first): %v", err)
@@ -219,10 +232,12 @@ func main() {
 	})
 	go tunnels.serve(tunnelListener)
 
-	sessions := newSessionManager(cp, sessionLinger, sessionMaxAge, maxSessionBytes)
+	meter := newMeter(cp, reportInterval)
+	go meter.run(context.Background()) // until the process ends: shutdown needs it
+	sessions := newSessionManager(cp, meter, sessionLinger, sessionMaxAge, int64(maxSessionBytes))
 	proxy := &http.Server{
 		Handler: &ingress{
-			cp: cp, reg: reg, sessions: sessions, auth: newAuthCache(cp, authCacheTTL),
+			cp: cp, reg: reg, sessions: sessions, meter: meter, auth: newAuthCache(cp, authCacheTTL),
 			audit:        slog.New(slog.NewJSONHandler(os.Stdout, nil)),
 			allowedPorts: allowedPorts, dialTimeout: dialTimeout, idleTimeout: idleTimeout, maxStreamAge: maxStreamAge,
 			ctx: ctx,
@@ -248,7 +263,7 @@ func main() {
 
 	<-ctx.Done()
 	stop() // a second signal kills the process immediately
-	log.Print("shutting down: finalizing open sessions")
+	log.Print("shutting down: reporting open sessions")
 	tunnelListener.Close()
 	proxy.Close()
 	sessions.shutdown(25 * time.Second)

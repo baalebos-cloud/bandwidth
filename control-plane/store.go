@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"time"
 
 	_ "github.com/lib/pq"
@@ -50,8 +51,10 @@ type EnterpriseClient struct {
 	// database keeps a SHA-256 hash, so the key cannot be shown again.
 	APIKey       string `json:",omitempty"`
 	APIKeyPrefix string
-	// CreditMinorUnits is the customer's prepaid balance, from the ledger.
+	// CreditMinorUnits is the prepaid credit left: the ledger balance less
+	// usage that is not booked yet.
 	CreditMinorUnits int64
+	UsedTodayBytes   int64 // since midnight in Lagos
 	CreatedAt        time.Time
 }
 
@@ -281,89 +284,35 @@ func (s *Store) ClaimSession(sessionID, token string) bool {
 	return n == 1
 }
 
-// FinalizeSession is still the ONLY place bytes become ledger credit, using
-// only the gateway-confirmed figure. It is idempotent and race-free: the
-// session row is locked for the whole transaction, only an 'open' or
-// 'active' session can be finalized, and the earning is booked in the same
-// transaction as the status change (plus a unique ledger reference), so a
-// retried or concurrent finalize can never credit twice.
-//
-// Fraud scoring still runs (with its own 2s cap) and is still fail-open:
-// a scoring outage leaves the session unscored, never uncredited.
-//
-// Scoring happens before the transaction opens, so no connection or row
-// lock is held while waiting for the model (see maxDBConns). The status is
-// checked again under the lock; the first check only avoids scoring a
-// session that is already finalized.
-func (s *Store) FinalizeSession(sessionID string, gatewayConfirmedBytes, clientReportedBytes uint64) (credited int64, err error) {
-	var nodeID, status string
-	err = s.db.QueryRow(`SELECT node_id, status FROM bandwidth_sessions WHERE session_id = $1`, sessionID).Scan(&nodeID, &status)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, errUnknownSession
-	}
-	if err != nil {
-		return 0, err
-	}
-	if status == "finalized" {
-		return 0, errSessionAlreadyFinalized
-	}
-	score, flagged, scored := scoreSessionForFraud(sessionID, nodeID, gatewayConfirmedBytes, clientReportedBytes, s)
-
+// FinalizeSession closes a session with the gateway's final byte count. It
+// moves no money: the bytes become usage, which only BookUsage books. The
+// gateway now ends sessions through its usage reports (RecordUsage); this
+// stays for gateways from before that.
+func (s *Store) FinalizeSession(sessionID string, gatewayConfirmedBytes, clientReportedBytes uint64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer tx.Rollback()
-
+	var status string
 	err = tx.QueryRow(`SELECT status FROM bandwidth_sessions WHERE session_id = $1 FOR UPDATE`, sessionID).Scan(&status)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, errUnknownSession
+		return errUnknownSession
 	}
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if status == "finalized" {
-		return 0, errSessionAlreadyFinalized
+		return errSessionAlreadyFinalized
 	}
-	if status != "open" && status != "active" {
-		return 0, fmt.Errorf("session cannot be finalized from status %q", status)
+	if err := recordUsage(tx, "", []SessionTotal{{SessionID: sessionID, Bytes: gatewayConfirmedBytes, Final: true}}); err != nil {
+		return err
 	}
-
-	var userID string
-	if err := tx.QueryRow(`SELECT user_id FROM nodes WHERE id = $1`, nodeID).Scan(&userID); err != nil {
-		return 0, fmt.Errorf("session node lookup failed: %w", err)
+	if _, err := tx.Exec(`UPDATE bandwidth_sessions SET client_reported_bytes = $2 WHERE session_id = $1`,
+		sessionID, int64(min(clientReportedBytes, math.MaxInt64))); err != nil {
+		return err
 	}
-
-	amount := creditForBytes(gatewayConfirmedBytes, earningRateMinorPerGiB)
-
-	var scoreArg, flagArg any
-	if scored {
-		scoreArg, flagArg = score, flagged
-	}
-	if _, err := tx.Exec(
-		`UPDATE bandwidth_sessions
-		    SET status = 'finalized', ended_at = now(),
-		        gateway_confirmed_bytes = $2, client_reported_bytes = $3,
-		        ml_fraud_score = COALESCE($4, ml_fraud_score), ml_fraud_flag = COALESCE($5, ml_fraud_flag),
-		        credited_minor_units = $6
-		  WHERE session_id = $1`,
-		sessionID, gatewayConfirmedBytes, clientReportedBytes, scoreArg, flagArg, amount); err != nil {
-		return 0, err
-	}
-
-	if flagged {
-		// Graduated response: drop trust score, don't auto-ban on one flag.
-		if _, err := tx.Exec(`UPDATE nodes SET trust_score = GREATEST(0, trust_score - 15) WHERE id = $1`, nodeID); err != nil {
-			return 0, err
-		}
-	}
-
-	if amount > 0 {
-		if err := bookPair(tx, platformRevenueLeg, userLeg(userID), amount, "bandwidth_earning", sessionID); err != nil {
-			return 0, err
-		}
-	}
-	return amount, tx.Commit()
+	return tx.Commit()
 }
 
 // AccountBalance returns a wallet's or customer's balance. If many entries

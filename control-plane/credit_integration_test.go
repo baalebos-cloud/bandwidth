@@ -184,7 +184,10 @@ func TestCheckpointedBalanceMatchesHistoryUnderConcurrency(t *testing.T) {
 		go func() {
 			defer writers.Done()
 			for i := w; i < len(sessions); i += 8 {
-				if _, err := s.FinalizeSession(sessions[i], bytesPerGiB/4, bytesPerGiB/4); err != nil {
+				if err := s.FinalizeSession(sessions[i], bytesPerGiB/4, bytesPerGiB/4); err != nil {
+					t.Error(err)
+				}
+				if err := bookAllErr(s); err != nil {
 					t.Error(err)
 				}
 				if err := s.ReserveForPayout(userID, 7, fmt.Sprintf("cp-%s-%d", userID, i)); err != nil {
@@ -209,6 +212,10 @@ func TestCheckpointedBalanceMatchesHistoryUnderConcurrency(t *testing.T) {
 		if n != 1 {
 			t.Errorf("%s has %d checkpoints; the test proved nothing", account, n)
 		}
+	}
+	earned := (5 + int64(len(sessions))/4) * int64(earningRateMinorPerGiB)
+	if got := mustBalance(t, s, userID); got != earned-7*int64(len(sessions)) {
+		t.Errorf("wallet holds %d after concurrent bookings, want %d", got, earned-7*int64(len(sessions)))
 	}
 	if v := violations(t, s, "checkpoint_mismatch"); len(v) != 0 {
 		t.Errorf("reconciliation reports %v", v)

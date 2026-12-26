@@ -112,16 +112,17 @@ func (s *Store) RegisterEnterpriseClient(name, useCase, ip string) (*EnterpriseC
 
 const enterpriseColumns = `id, company_name, kyb_status, declared_use_case, rate_limit_gb_daily,
 	COALESCE(rejection_reason,''), COALESCE(api_key_prefix,''), created_at,
-	(SELECT COALESCE(MAX(cp.balance_minor_units), 0)
+	GREATEST(0, (SELECT COALESCE(MAX(cp.balance_minor_units), 0)
 	        + COALESCE(SUM(CASE WHEN l.direction='credit' THEN l.amount_minor_units ELSE -l.amount_minor_units END), 0)
 	   FROM (SELECT 'ent:' || enterprise_clients.id AS account_id) a
 	   LEFT JOIN account_checkpoints cp ON cp.account_id = a.account_id
-	   LEFT JOIN ledger_entries l ON l.account_id = a.account_id AND l.id > COALESCE(cp.through_entry_id, 0))`
+	   LEFT JOIN ledger_entries l ON l.account_id = a.account_id AND l.id > COALESCE(cp.through_entry_id, 0))
+	- ` + unbookedCost + `), ` + usedToday
 
 func scanEnterprise(row interface{ Scan(...any) error }) (*EnterpriseClient, error) {
 	c := &EnterpriseClient{}
 	err := row.Scan(&c.ID, &c.CompanyName, &c.KYBStatus, &c.DeclaredUseCase, &c.RateLimitGBDay,
-		&c.RejectionReason, &c.APIKeyPrefix, &c.CreatedAt, &c.CreditMinorUnits)
+		&c.RejectionReason, &c.APIKeyPrefix, &c.CreatedAt, &c.CreditMinorUnits, &c.UsedTodayBytes)
 	return c, err
 }
 

@@ -45,9 +45,18 @@ type fakeControlPlane struct {
 	banned     map[string]bool
 	denied     []string
 	sessions   map[string]string // session id -> node id
-	finalized  map[string]uint64
-	replays    int
+	reported   map[string]int64  // session id -> last reported total
+	finalized  map[string]bool
 	authorizes int
+
+	credit   int64 // bytes the customer has paid for
+	maxLease int64
+	refusal  string // refuse every lease with this
+	down     bool   // the metering call fails
+	reports  int    // successful metering calls
+	leases   int    // leases granted
+	ttl      int    // lease lifetime in seconds
+	released bool
 }
 
 func (f *fakeControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -59,7 +68,10 @@ func (f *fakeControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		NodeID, APIKey, SessionID             string
 		NodeIDs                               []string
 		Challenge, CertFingerprint, Signature []byte
-		GatewayConfirmedBytes                 uint64
+		GatewayID                             string
+		Sessions                              []sessionTotal
+		Leases                                []string
+		Release                               bool
 	}
 	json.NewDecoder(r.Body).Decode(&req)
 	f.mu.Lock()
@@ -115,14 +127,35 @@ func (f *fakeControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		id := fmt.Sprintf("s%d", len(f.sessions)+1)
 		f.sessions[id] = req.NodeID
 		reply(201, map[string]string{"session_id": id})
-	case "/v1/sessions/finalize":
-		if _, dup := f.finalized[req.SessionID]; dup {
-			f.replays++
-			w.WriteHeader(409)
+	case "/v1/internal/relay/usage":
+		if f.down || req.GatewayID == "" {
+			w.WriteHeader(503)
 			return
 		}
-		f.finalized[req.SessionID] = req.GatewayConfirmedBytes
-		reply(200, map[string]string{})
+		f.reports++
+		for _, s := range req.Sessions {
+			f.reported[s.SessionID] = max(f.reported[s.SessionID], s.Bytes)
+			f.finalized[s.SessionID] = f.finalized[s.SessionID] || s.Final
+		}
+		used := int64(0)
+		for _, n := range f.reported {
+			used += n
+		}
+		leases := map[string]lease{}
+		for _, id := range req.Leases {
+			l := lease{ValidSeconds: f.ttl, Refusal: f.refusal}
+			if l.Refusal == "" {
+				l.RemainingBytes = max(0, min(f.credit-used, f.maxLease))
+				l.Full = l.RemainingBytes == f.maxLease
+				if l.RemainingBytes == 0 {
+					l.Refusal = "no_credit"
+				}
+			}
+			f.leases++
+			leases[id] = l
+		}
+		f.released = f.released || req.Release
+		reply(200, map[string]any{"leases": leases})
 	default:
 		w.WriteHeader(404)
 	}
@@ -131,10 +164,21 @@ func (f *fakeControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (f *fakeControlPlane) totals() (opened, finalized int, bytes uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, b := range f.finalized {
-		bytes += b
+	for _, b := range f.reported {
+		bytes += uint64(b)
 	}
-	return len(f.sessions), len(f.finalized), bytes
+	for _, done := range f.finalized {
+		if done {
+			finalized++
+		}
+	}
+	return len(f.sessions), finalized, bytes
+}
+
+func (f *fakeControlPlane) set(change func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	change()
 }
 
 type gatewayUnderTest struct {
@@ -142,6 +186,7 @@ type gatewayUnderTest struct {
 	cp         *fakeControlPlane
 	reg        *registry
 	sessions   *sessionManager
+	meter      *meter
 	in         *ingress
 	tunnelAddr string
 	proxyAddr  string
@@ -153,7 +198,8 @@ type gatewayUnderTest struct {
 func startGateway(t *testing.T, tweak func(*gatewayUnderTest)) *gatewayUnderTest {
 	t.Helper()
 	fcp := &fakeControlPlane{keys: map[string]ed25519.PublicKey{}, banned: map[string]bool{},
-		denied: []string{"denied.example"}, sessions: map[string]string{}, finalized: map[string]uint64{}}
+		denied: []string{"denied.example"}, sessions: map[string]string{},
+		reported: map[string]int64{}, finalized: map[string]bool{}, credit: 1 << 40, maxLease: 1 << 30, ttl: 300}
 	cpSrv := httptest.NewServer(fcp)
 	t.Cleanup(cpSrv.Close)
 
@@ -169,14 +215,18 @@ func startGateway(t *testing.T, tweak func(*gatewayUnderTest)) *gatewayUnderTest
 	g := &gatewayUnderTest{t: t, cp: fcp, cert: leaf, pool: x509.NewCertPool(), stop: cancel}
 	g.pool.AddCert(leaf)
 	g.reg = newRegistry(cp, 10)
-	g.sessions = newSessionManager(cp, 50*time.Millisecond, time.Hour, 1<<30)
-	g.in = &ingress{cp: cp, reg: g.reg, sessions: g.sessions, auth: newAuthCache(cp, time.Minute),
+	g.meter = newMeter(cp, 20*time.Millisecond)
+	g.sessions = newSessionManager(cp, g.meter, 50*time.Millisecond, time.Hour, 1<<30)
+	g.in = &ingress{cp: cp, reg: g.reg, sessions: g.sessions, meter: g.meter, auth: newAuthCache(cp, time.Minute),
 		audit:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		allowedPorts: map[uint16]bool{80: true, 443: true}, dialTimeout: 2 * time.Second,
 		idleTimeout: 5 * time.Second, maxStreamAge: time.Minute, ctx: ctx}
 	if tweak != nil {
 		tweak(g)
 	}
+	meterCtx, stopMeter := context.WithCancel(context.Background())
+	t.Cleanup(stopMeter)
+	go g.meter.run(meterCtx)
 	g.reg.refreshPolicy()
 
 	listen := func(min uint16) net.Listener {
@@ -460,8 +510,8 @@ func TestConcurrentConnectionsShareOneSession(t *testing.T) {
 	}
 	g.cp.mu.Lock()
 	defer g.cp.mu.Unlock()
-	if g.cp.authorizes != 1 || g.cp.replays != 0 {
-		t.Fatalf("%d authorize calls and %d finalize replays, want 1 and 0", g.cp.authorizes, g.cp.replays)
+	if g.cp.authorizes != 1 || g.cp.leases != 1 {
+		t.Fatalf("%d authorize calls and %d leases, want 1 and 1", g.cp.authorizes, g.cp.leases)
 	}
 }
 
@@ -501,6 +551,9 @@ func TestShutdownFinalizesLiveSessions(t *testing.T) {
 	g.sessions.shutdown(5 * time.Second)
 	if _, f, n := g.cp.totals(); f != 1 || n != 10 {
 		t.Fatalf("finalized %d sessions, %d bytes; want 1 and 10", f, n)
+	}
+	if !g.cp.released {
+		t.Fatal("unused credit was not handed back")
 	}
 }
 
@@ -785,29 +838,8 @@ func TestParseProxyUser(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Finalize retries and the connection limit
+// The connection limit
 // ---------------------------------------------------------------------
-
-func TestFinalizeRetries(t *testing.T) {
-	for _, c := range []struct {
-		replies []int
-		want    bool
-	}{
-		{[]int{502, 502, 200}, true},
-		{[]int{409}, true},  // an earlier attempt got through
-		{[]int{404}, false}, // retrying cannot help
-	} {
-		var calls atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(c.replies[calls.Add(1)-1])
-		}))
-		got := newControlPlane(srv.URL, "k").finalize(context.Background(), "s1", 42)
-		if got != c.want || int(calls.Load()) != len(c.replies) {
-			t.Errorf("%v: got %v after %d calls", c.replies, got, calls.Load())
-		}
-		srv.Close()
-	}
-}
 
 func TestLimitListenerRefusesAndRecovers(t *testing.T) {
 	raw, _ := net.Listen("tcp", "127.0.0.1:0")

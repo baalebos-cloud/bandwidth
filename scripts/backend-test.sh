@@ -94,7 +94,12 @@ echo "=== 7. Session creation + relay (requires the gateway, a built rust-relay 
 SESS_STATUS=$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $CP/v1/sessions -H "Authorization: Bearer $ENT_KEY" -d "{\"NodeID\":\"$NODE_ID\"}")
 check "session creation with approved enterprise + real node -> 201" "201" "$SESS_STATUS"
 
-balance() { curl -s -m 5 $CP/v1/wallet/$PHONE -H "Authorization: Bearer $TOKEN" | sed -n 's/.*"balance_minor_units":\([0-9]*\).*/\1/p'; }
+wallet() { curl -s -m 5 $CP/v1/wallet/$PHONE -H "Authorization: Bearer $TOKEN" | sed -n "s/.*\"$1\":\([0-9]*\).*/\1/p"; }
+balance() { wallet balance_minor_units; }
+# Booked plus still to be booked, so the timing of the booking worker doesn't matter.
+earned() { local b p; b=$(balance); p=$(wallet pending_minor_units); echo $(( ${b:-0} + ${p:-0} )); }
+credit() { curl -s -m 5 $CP/v1/enterprise/whoami -H "Authorization: Bearer $1" | sed -n 's/.*"CreditMinorUnits":\([0-9]*\).*/\1/p'; }
+topup() { curl -s -m 5 -w '\n%{http_code}' -X POST "$CP/v1/admin/enterprise/$1/topup" -H "Authorization: Bearer ${4:-$ADMIN_API_KEY}" -d "{\"AmountMinorUnits\":$2,\"BankReference\":\"$3\",\"Note\":\"suite-internal\"}"; }
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NODE_BIN="$ROOT/client/rust-relay/target/release/rust-relay"
 GW_CERT="$ROOT/gateway/gateway-cert.pem"
@@ -108,7 +113,11 @@ RELAY_TEST_URL="${RELAY_TEST_URL:-https://registry.npmjs.org/typescript/-/typesc
 RELAY_TEST_SHA1="${RELAY_TEST_SHA1:-5f3449e31c9d94febb17de03cc081dd56d81db5b}"
 
 if [ -x "$NODE_BIN" ]; then
-  check "proxy with no node connected -> 503" "503" "$(connect_status "$ENT_KEY" https://example.com/)"
+  check "proxy for a customer without credit -> 402" "402" "$(connect_status "$ENT_KEY" https://example.com/)"
+  topup "$ENT_ID" 1000000 "RELAY$(date +%s%N)" >/dev/null
+  # A refusal is remembered for 5 s.
+  for _ in $(seq 1 20); do NO_NODE=$(connect_status "$ENT_KEY" https://example.com/); [ "$NO_NODE" != 402 ] && break; sleep 0.5; done
+  check "after a top-up, with no node connected -> 503" "503" "$NO_NODE"
 
   NODE_DIR=$(mktemp -d)
   CONTROL_PLANE_URL=$CP NODE_PHONE_NUMBER="$PHONE" GATEWAY_ADDR="localhost:$GW_PORT" GATEWAY_CA_FILE="$GW_CERT" \
@@ -119,7 +128,7 @@ if [ -x "$NODE_BIN" ]; then
   check "node registers its device key and opens a tunnel" "1" "$(grep -c '^tunnel ready' /tmp/relay_test_output.log)"
   check "a node that proved its key becomes active" "1" "$(curl -s -m 5 $CP/v1/nodes -H "Authorization: Bearer $ADMIN_API_KEY" | grep -c "\"ID\":\"$(sed -n 's/^registered node //p' /tmp/relay_test_output.log)\"[^}]*\"Status\":\"active\"")"
 
-  BAL_BEFORE=$(balance)
+  BAL_BEFORE=$(balance); EARNED_BEFORE=$(earned); CREDIT_BEFORE=$(credit "$ENT_KEY")
   check "HTTPS request to a real site through proxy and node -> 200" "200" "$(via_proxy "$ENT_KEY" -o /dev/null -w '%{http_code}' https://example.com/)"
   GOT_SHA1=$(via_proxy "$ENT_KEY" "$RELAY_TEST_URL" | tee "$NODE_DIR/file" | sha1sum | cut -d' ' -f1)
   FILE_SIZE=$(wc -c < "$NODE_DIR/file")
@@ -134,13 +143,29 @@ if [ -x "$NODE_BIN" ]; then
   check "relay to a port other than 80/443 -> 403" "403" "$(connect_status "$ENT_KEY" https://example.com:22/)"
   check "relay to a denylisted domain -> 403" "403" "$(connect_status "$ENT_KEY" https://www.nitda.gov.ng/)"
 
-  # The session is finalized GATEWAY_SESSION_LINGER after the last connection.
+  # Usage is reported every GATEWAY_REPORT_INTERVAL and booked after each
+  # USAGE_BOOKING_PERIOD (2 s and 5 s in the generated .env).
   WAIT=90; [ "$GOT_SHA1" = "$RELAY_TEST_SHA1" ] || WAIT=1
   for _ in $(seq 1 $WAIT); do BAL_AFTER=$(balance); [ "${BAL_AFTER:-0}" -gt "${BAL_BEFORE:-0}" ] && break; sleep 1; done
-  EARNED=$(( ${BAL_AFTER:-0} - ${BAL_BEFORE:-0} ))
+  check "earnings are booked into the wallet" "1" "$([ "${BAL_AFTER:-0}" -gt "${BAL_BEFORE:-0}" ] && echo 1 || echo 0)"
+  sleep 5 # the last bytes and the end of the session
+  EARNED_AFTER=$(earned); EARNED=$(( EARNED_AFTER - EARNED_BEFORE )); CHARGED=$(( CREDIT_BEFORE - $(credit "$ENT_KEY") ))
   # 40000 minor units per GiB; TLS and HTTP overhead may add a few percent.
   MIN=$(( FILE_SIZE * 40000 / 1073741824 )); MAX=$(( MIN + MIN / 20 + 2 ))
   check "node owner is credited for the bytes the customer received ($MIN..$MAX, got $EARNED)" "1" "$([ "$EARNED" -ge "$MIN" ] && [ "$EARNED" -le "$MAX" ] && [ "$MIN" -gt 0 ] && echo 1 || echo 0)"
+  CMIN=$(( FILE_SIZE * 100000 / 1073741824 )); CMAX=$(( CMIN + CMIN / 20 + 3 ))
+  check "the customer is charged for the same bytes ($CMIN..$CMAX, got $CHARGED)" "1" "$([ "$CHARGED" -ge "$CMIN" ] && [ "$CHARGED" -le "$CMAX" ] && echo 1 || echo 0)"
+
+  # NGN 1 buys just over 1 MB: the 4 MB download must be cut off there.
+  LOW_RESP=$(curl -s -m 5 -X POST $CP/v1/enterprise/register -d '{"CompanyName":"Low Credit Co","UseCase":"Automated testing"}')
+  LOW_ID=$(echo "$LOW_RESP" | sed -n 's/.*"ID":"\([^"]*\)".*/\1/p')
+  LOW_KEY=$(echo "$LOW_RESP" | sed -n 's/.*"APIKey":"\([^"]*\)".*/\1/p')
+  curl -s -o /dev/null -m 5 -X POST $CP/v1/enterprise/approve -H "Authorization: Bearer $ADMIN_API_KEY" -d "{\"ID\":\"$LOW_ID\"}"
+  topup "$LOW_ID" 100 "LOW$(date +%s%N)" >/dev/null
+  LOW_BYTES=$(via_proxy "$LOW_KEY" "$RELAY_TEST_URL" | wc -c)
+  check "a download stops when credit runs out (got $LOW_BYTES of $FILE_SIZE bytes for 1073741 paid)" "1" "$([ "$LOW_BYTES" -gt 800000 ] && [ "$LOW_BYTES" -le 1073741 ] && echo 1 || echo 0)"
+  check "the next connection -> 402, and credit is exactly 0" "402 0" "$(connect_status "$LOW_KEY" https://example.com/) $(credit "$LOW_KEY")"
+  sleep 3; EARNED_AFTER=$(earned)
 
   # Farming: push bytes at the gateway the way the pre-Phase-3 node did,
   # with a genuine, unused session token.
@@ -151,7 +176,8 @@ if [ -x "$NODE_BIN" ]; then
     | timeout 10 openssl s_client -quiet -connect "localhost:$GW_PORT" >/dev/null 2>&1
   sleep 4
   F_STATUS=$(curl -s -m 5 $CP/v1/sessions/mine -H "Authorization: Bearer $ENT_KEY" | grep -o "\"SessionID\":\"$F_ID\"[^}]*" | grep -o '"GatewayConfirmedBytes":[0-9]*')
-  check "a node pushing 10 MB at the gateway earns nothing" "$BAL_AFTER \"GatewayConfirmedBytes\":0" "$(balance) $F_STATUS"
+  F_EARNED=$(( $(earned) - EARNED_AFTER )) # booking may move the rounding by 1
+  check "a node pushing 10 MB at the gateway earns nothing" "1 \"GatewayConfirmedBytes\":0" "$([ "${F_EARNED#-}" -le 1 ] && echo 1 || echo 0) $F_STATUS"
 
   kill $NODE_PID 2>/dev/null; wait $NODE_PID 2>/dev/null
 else
@@ -199,18 +225,20 @@ check "ledger reserve with wrong internal key -> 401" "401" "$(curl -s -o /dev/n
 echo ""
 echo "=== 11. Money correctness (needs INTERNAL_SERVICE_KEY) ==="
 if [ -n "${INTERNAL_SERVICE_KEY:-}" ]; then
+  topup "$ENT_ID" 1000000 "MONEY$(date +%s%N)" >/dev/null
   S2_RESP=$(curl -s -m 5 -X POST $CP/v1/sessions -H "Authorization: Bearer $ENT_KEY" -d "{\"NodeID\":\"$NODE_ID\"}")
   S2_ID=$(echo "$S2_RESP" | sed -n 's/.*"session_id":"\([^"]*\)".*/\1/p')
   S2_TOK=$(echo "$S2_RESP" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
   V1=$(curl -s -m 5 -X POST $CP/v1/sessions/validate -H "Authorization: Bearer $INTERNAL_SERVICE_KEY" -d "{\"SessionID\":\"$S2_ID\",\"Token\":\"$S2_TOK\"}")
   V2=$(curl -s -m 5 -X POST $CP/v1/sessions/validate -H "Authorization: Bearer $INTERNAL_SERVICE_KEY" -d "{\"SessionID\":\"$S2_ID\",\"Token\":\"$S2_TOK\"}")
   check "a session token admits exactly one gateway connection" "true false" "$(echo "$V1" | grep -o 'true\|false') $(echo "$V2" | grep -o 'true\|false')"
-  B0=$(curl -s -m 5 $CP/v1/wallet/$PHONE -H "Authorization: Bearer $TOKEN" | sed -n 's/.*"balance_minor_units":\([0-9]*\).*/\1/p')
+  B0=$(balance); C0=$(credit "$ENT_KEY")
   F1=$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $CP/v1/sessions/finalize -H "Authorization: Bearer $INTERNAL_SERVICE_KEY" -d "{\"SessionID\":\"$S2_ID\",\"GatewayConfirmedBytes\":1073741824,\"ClientReportedBytes\":1073741824}")
   F2=$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $CP/v1/sessions/finalize -H "Authorization: Bearer $INTERNAL_SERVICE_KEY" -d "{\"SessionID\":\"$S2_ID\",\"GatewayConfirmedBytes\":1073741824,\"ClientReportedBytes\":1073741824}")
   check "finalize then replayed finalize -> 200 then 409" "200 409" "$F1 $F2"
-  B1=$(curl -s -m 5 $CP/v1/wallet/$PHONE -H "Authorization: Bearer $TOKEN" | sed -n 's/.*"balance_minor_units":\([0-9]*\).*/\1/p')
-  check "a 1 GiB session is credited exactly once (40000 minor units)" "40000" "$(( ${B1:-0} - ${B0:-0} ))"
+  for _ in $(seq 1 90); do B1=$(balance); [ "$B1" -ge $(( B0 + 40000 )) ] && break; sleep 1; done
+  sleep 6 # one more booking period, to catch a second booking
+  check "1 GiB pays the owner 40000 and costs the customer 100000 minor units, once" "40000 100000" "$(( $(balance) - B0 )) $(( C0 - $(credit "$ENT_KEY") ))"
   check "legacy reverse without a reservation is refused (no money creation)" "400" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST $CP/v1/ledger/reverse -H "Authorization: Bearer $INTERNAL_SERVICE_KEY" -d "{\"UserID\":\"$PHONE\",\"Amount\":1000,\"ReferenceID\":\"never-reserved-$RANDOM\"}")"
 else
   echo "[SKIP] money-correctness checks — export INTERNAL_SERVICE_KEY to run them"
@@ -253,17 +281,17 @@ check "denylist without the admin key -> 401" "401" "$(curl -s -o /dev/null -w '
 DENY="deny-$RANDOM.example"
 deny() { curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST "$CP/v1/admin/egress-denylist$1" -H "Authorization: Bearer $ADMIN_API_KEY" -d "{\"Domain\":\"$2\",\"Reason\":\"suite\"}"; }
 check "denylist add, remove, remove again, invalid name" "200 200 404 400" "$(deny "" "*.$DENY") $(deny /remove "$DENY") $(deny /remove "$DENY") $(deny "" "http://x")"
-check "relay endpoints refuse a wrong internal key" "401 401 401" "$(for p in nodes/authenticate relay/authorize relay/sessions; do curl -s -o /dev/null -w '%{http_code} ' -m 5 -X POST $CP/v1/internal/$p -H 'Authorization: Bearer wrong' -d '{}'; done | sed 's/ $//')"
+check "relay endpoints refuse a wrong internal key" "401 401 401 401" "$(for p in nodes/authenticate relay/authorize relay/sessions relay/usage; do curl -s -o /dev/null -w '%{http_code} ' -m 5 -X POST $CP/v1/internal/$p -H 'Authorization: Bearer wrong' -d '{}'; done | sed 's/ $//')"
 
 # Prepaid customer credit.
-topup() { curl -s -m 5 -w '\n%{http_code}' -X POST "$CP/v1/admin/enterprise/$1/topup" -H "Authorization: Bearer ${4:-$ADMIN_API_KEY}" -d "{\"AmountMinorUnits\":$2,\"BankReference\":\"$3\",\"Note\":\"suite-internal\"}"; }
+CREDIT_BEFORE=$(credit "$ENT_KEY")
 TREF="TRF$(date +%s%N)"
 check "top-up without the admin key -> 401" "401" "$(topup "$ENT_ID" 5000000 "$TREF" wrong | tail -1)"
 check "top-up for a rejected customer -> 403" "403" "$(topup "$REJ_ID" 5000000 "$TREF" | tail -1)"
 check "top-up with a zero, fractional or missing amount -> 400" "400 400 400" "$(topup "$ENT_ID" 0 "$TREF" | tail -1) $(topup "$ENT_ID" 1.5 "$TREF" | tail -1) $(topup "$ENT_ID" null "$TREF" | tail -1)"
 check "top-up -> 201" "201" "$(topup "$ENT_ID" 5000000 "$TREF" | tail -1)"
 check "same bank reference again, retyped in lower case -> 409" "409" "$(topup "$ENT_ID" 5000000 " $(echo "$TREF" | tr A-Z a-z)" | tail -1)"
-check "the customer was credited exactly once" "1" "$(curl -s -m 5 $CP/v1/enterprise/whoami -H "Authorization: Bearer $ENT_KEY" | grep -c '"CreditMinorUnits":5000000[,}]')"
+check "the customer was credited exactly once" "1" "$([ $(( $(credit "$ENT_KEY") - CREDIT_BEFORE )) = 5000000 ] && echo 1 || echo 0)"
 MY_TOPUPS=$(curl -s -m 5 $CP/v1/enterprise/topups -H "Authorization: Bearer $ENT_KEY")
 check "customer sees the top-up but not the internal note" "1" "$(echo "$MY_TOPUPS" | grep -q "$TREF" && ! echo "$MY_TOPUPS" | grep -q suite-internal && echo 1 || echo 0)"
 check "another customer does not see it" "[]" "$(curl -s -m 5 $CP/v1/enterprise/topups -H "Authorization: Bearer $REJ_KEY")"
