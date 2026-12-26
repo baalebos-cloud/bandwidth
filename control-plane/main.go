@@ -7,8 +7,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -100,7 +102,28 @@ func main() {
 		MaxHeaderBytes:    32 << 10,
 	}
 	log.Printf("control-plane listening on %s", srv.Addr)
-	log.Fatal(srv.ListenAndServe())
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	if err := serveUntil(ctx, srv, 25*time.Second); err != nil {
+		log.Fatal(err)
+	}
+	log.Print("control-plane stopped")
+}
+
+// serveUntil serves until ctx ends, then stops accepting and gives requests
+// already in flight up to grace to finish.
+func serveUntil(ctx context.Context, srv *http.Server, grace time.Duration) error {
+	failed := make(chan error, 1)
+	go func() { failed <- srv.ListenAndServe() }()
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+	}
+	log.Print("shutting down: finishing requests in flight")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	return srv.Shutdown(shutdownCtx)
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {

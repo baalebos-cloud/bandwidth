@@ -64,9 +64,14 @@ function makeMemoryStore() {
       if (From !== To && To === 'failed') book('payout_clearing', p.userId, p.amount, `reversal:${p.id}`);
       return { ...p };
     },
-    async listPayouts({ userId = '', statuses = [] } = {}) {
-      return [...payouts.values()]
+    pageSize: 200,
+    async listPayouts({ userId = '', statuses = [], oldestFirst = false, after = '' } = {}) {
+      let all = [...payouts.values()]; // insertion order: oldest first
+      if (after) all = all.slice(all.findIndex((p) => p.id === after) + 1);
+      if (!oldestFirst) all.reverse();
+      return all
         .filter((p) => (!userId || p.userId === userId) && (!statuses.length || statuses.includes(p.status)))
+        .slice(0, this.pageSize)
         .map((p) => ({ ...p }));
     },
   };

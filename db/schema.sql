@@ -92,6 +92,9 @@ CREATE TABLE IF NOT EXISTS bandwidth_sessions (
     claimed_at TIMESTAMPTZ,
     credited_minor_units BIGINT
 );
+CREATE INDEX IF NOT EXISTS idx_sessions_started ON bandwidth_sessions (started_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_enterprise ON bandwidth_sessions (enterprise_client_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_node ON bandwidth_sessions (node_id, started_at);
 
 -- Every call to the fraud-scoring service is logged here, independent of
 -- bandwidth_sessions, so the model's behavior is auditable even if a
@@ -128,6 +131,7 @@ CREATE TABLE IF NOT EXISTS payout_requests (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_payout_idempotency ON payout_requests (user_id, idempotency_key);
 CREATE INDEX IF NOT EXISTS idx_payout_status ON payout_requests (status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_payout_created ON payout_requests (created_at, id);
 
 CREATE TABLE IF NOT EXISTS node_heartbeats (
     node_id UUID NOT NULL REFERENCES nodes(id),

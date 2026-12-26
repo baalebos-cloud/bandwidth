@@ -21,7 +21,9 @@ type controlPlane struct {
 }
 
 func newControlPlane(baseURL, key string) *controlPlane {
-	return &controlPlane{baseURL: baseURL, key: key, http: &http.Client{Timeout: 10 * time.Second}}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConnsPerHost = 64 // every call goes to one host; the default of 2 reconnects constantly
+	return &controlPlane{baseURL: baseURL, key: key, http: &http.Client{Timeout: 10 * time.Second, Transport: transport}}
 }
 
 // Refusals the caller must tell apart from an outage.

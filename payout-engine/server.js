@@ -77,7 +77,7 @@ function present(p) {
   };
 }
 
-function createApp({ cp, rails }) {
+function createApp({ cp, rails, staleAfterMs = STALE_AFTER_MS }) {
   const railNames = Object.keys(rails);
   const inFlight = new Set(); // payout ids being processed by THIS process
 
@@ -180,25 +180,47 @@ function createApp({ cp, rails }) {
    * (ambiguous provider answer) are re-queried and resolved only on a
    * definitive answer.
    */
-  async function sweep() {
-    let list;
+  async function sweepPayout(p) {
+    const age = Date.now() - new Date(p.updatedAt || p.createdAt).getTime();
+    if (inFlight.has(p.id) || age < staleAfterMs) return;
     try {
-      list = await cp.listPayouts({ statuses: ['reserved', 'submitted', 'needs_review'] });
+      if (p.status === 'reserved') await drive(p);
+      else await resolveByRequery(cp, rails, p, log);
     } catch (err) {
-      log(`recovery sweep skipped: ${err.message}`);
-      return;
+      if (err.code !== 'CONFLICT') log(`recovery sweep: payout ${p.id}: ${err.message}`);
     }
-    const now = Date.now();
-    for (const p of list) {
-      const age = now - new Date(p.updatedAt || p.createdAt).getTime();
-      if (inFlight.has(p.id) || age < STALE_AFTER_MS) continue;
-      try {
-        if (p.status === 'reserved') await drive(p);
-        else await resolveByRequery(cp, rails, p, log);
-      } catch (err) {
-        if (err.code !== 'CONFLICT') log(`recovery sweep: payout ${p.id}: ${err.message}`);
+  }
+
+  let sweeping = false;
+  let stopping = false;
+  /** Goes through the whole backlog, oldest first, one page at a time. */
+  async function sweep() {
+    if (sweeping) return; // a long backlog can outlast the interval
+    sweeping = true;
+    try {
+      let after = '';
+      while (!stopping) {
+        const page = await cp.listPayouts({
+          statuses: ['reserved', 'submitted', 'needs_review'], oldestFirst: true, after,
+        });
+        if (!page.length) return;
+        for (const p of page) {
+          if (stopping) return;
+          await sweepPayout(p);
+        }
+        after = page[page.length - 1].id;
       }
+    } catch (err) {
+      log(`recovery sweep stopped early: ${err.message}`);
+    } finally {
+      sweeping = false;
     }
+  }
+
+  /** Stops taking requests and lets the ones in progress finish. */
+  function stop() {
+    stopping = true;
+    return new Promise((resolve) => server.close(resolve));
   }
 
   const server = http.createServer((req, res) => {
@@ -214,7 +236,7 @@ function createApp({ cp, rails }) {
     });
   });
 
-  return { server, sweep };
+  return { server, sweep, stop };
 }
 
 if (require.main === module) {
@@ -229,9 +251,17 @@ if (require.main === module) {
     log('WARNING: INTERNAL_SERVICE_KEY and/or AUTH_SECRET not set: using hardcoded DEMO-ONLY-INSECURE defaults (APP_ENV=dev only).');
   }
   const cp = makeControlPlaneClient(CONTROL_PLANE_URL, INTERNAL_SERVICE_KEY);
-  const { server, sweep } = createApp({ cp, rails: buildRails() });
+  const { server, sweep, stop } = createApp({ cp, rails: buildRails() });
   server.listen(PORT, () => log(`payout-engine listening on :${PORT}, control-plane at ${CONTROL_PLANE_URL}`));
   setInterval(sweep, SWEEP_INTERVAL_MS).unref();
+  // Anything cut off by the deadline is picked up by the next sweep.
+  const shutdown = () => {
+    log('shutting down: finishing requests in progress');
+    setTimeout(() => process.exit(0), 25000).unref();
+    stop().then(() => process.exit(0));
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 module.exports = { createApp };

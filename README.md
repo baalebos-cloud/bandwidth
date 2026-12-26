@@ -136,6 +136,28 @@ Known limits of this milestone:
 - The Android and iOS sources still speak the old protocol and cannot
   connect to this gateway. They move to the new one in Phase 5.
 
+## Load limits (Phase 3a.1)
+
+Measured on one 4-core machine with simulated nodes and customers, so
+treat these as relative figures, not capacity promises.
+
+| | Before | After |
+|---|---|---|
+| 200 sessions finalized at once | control plane hung until restarted | all booked, about 2 s |
+| Gateway restart | 0 of 30 sessions booked | 200 of 200 booked, exits in 2 s |
+| One download at 100 ms round trip | 11 Mbit/s | 42 Mbit/s (`GATEWAY_STREAM_WINDOW`) |
+| Connected nodes per gateway | 1,000 | 5,000 tested, limit 10,000 (`GATEWAY_MAX_NODES`) |
+| Choosing among 10,000 nodes | 2.3 ms | under 1 µs |
+
+- **Never use `s.db` while holding a transaction** in the control plane.
+  It needs a second pooled connection, and enough callers doing that at
+  once wait for each other for ever.
+- **Fraud scoring is the slow part of a finalize** (about 65 ms each). In a
+  large burst some scores pass their 2 s limit: those sessions are paid but
+  left unscored (100 of 200 in the restart test). Phase 4 moves scoring to a
+  queue.
+- **Only one gateway can run usefully**: its node list is in memory.
+
 ## Money-movement guarantees (Phase 1)
 
 All of these are covered by database integration tests in
@@ -241,7 +263,7 @@ exists. That is deliberate.
 | Enterprise sign-up | Name/use-case validated (400), 10 sign-ups per IP per hour. | Backend suite + DB integration test |
 | HTTP surface | Method-specific routes (405 on the wrong method), 64 KiB body limit, server read/write/idle timeouts, panic recovery, `Cache-Control: no-store`, and a CORS allowlist (`CORS_ALLOWED_ORIGINS`, default: the three local frontends) instead of `*`. | Go unit tests + backend suite |
 | Fraud service | `/score` requires the internal service key (constant-time compare), validates input (400), caps body size, and refuses to start outside dev without a strong key. Scoring stays fail-open for finalization. | pytest + backend suite |
-| Gateway | 10 s handshake deadline, 60 s idle timeout, per-session byte cap (`GATEWAY_MAX_SESSION_BYTES`, 10 GiB, bytes past the cap are never credited), frame size limits, and a connection cap per listener (`GATEWAY_MAX_CONNS`). | Go unit tests |
+| Gateway | 10 s handshake deadline, 60 s idle timeout, per-session byte cap (`GATEWAY_MAX_SESSION_BYTES`, 10 GiB, bytes past the cap are never credited), frame size limits, and caps on customer connections (`GATEWAY_MAX_CONNS`) and nodes (`GATEWAY_MAX_NODES`). | Go unit tests |
 
 Still open and planned for milestone 3c: user ids are still phone numbers
 (opaque `usr_…` ids are planned).

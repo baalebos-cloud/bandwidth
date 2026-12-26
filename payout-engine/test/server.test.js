@@ -94,3 +94,27 @@ test('fails closed when revocation cannot be checked', async () => {
     assert.strictEqual(r.status, 503);
   });
 });
+
+test('the recovery sweep reaches the oldest payout behind a backlog longer than a page', async () => {
+  const store = makeMemoryStore();
+  store.pageSize = 2;
+  store.credit('u1', 100000);
+  const asked = [];
+  const provider = {
+    name: 'p',
+    send: async () => { throw new Error('unused'); },
+    queryStatus: async (id) => { asked.push(id); return id === 'req-0' ? 'success' : 'pending'; },
+  };
+  const ids = [];
+  for (let i = 0; i < 5; i++) {
+    const { body: p } = await store.createPayout({ UserID: 'u1', IdempotencyKey: `k${i}`, Amount: 100, Rail: 'vtu' });
+    await store.transition({ ID: p.id, From: 'reserved', To: 'submitted', Provider: 'p', ProviderRequestID: `req-${i}` });
+    await store.transition({ ID: p.id, From: 'submitted', To: 'needs_review' });
+    ids.push(p.id);
+  }
+  const { sweep } = createApp({ cp: store, rails: { vtu: { primary: provider } }, staleAfterMs: 0 });
+  await Promise.all([sweep(), sweep()]); // the second finds one running and leaves it to it
+  assert.deepStrictEqual(asked, ['req-0', 'req-1', 'req-2', 'req-3', 'req-4']);
+  const open = await store.listPayouts({ statuses: ['success'] });
+  assert.deepStrictEqual(open.map((p) => p.id), [ids[0]]);
+});

@@ -85,6 +85,12 @@ type Store struct {
 	db *sql.DB
 }
 
+// maxDBConns bounds the connection pool. Code that holds a transaction must
+// not also use s.db: each such call needs a second connection, and once
+// every connection is held by a caller waiting for another, none is ever
+// released.
+const maxDBConns = 20
+
 func NewStore() *Store {
 	db, err := sql.Open("postgres", databaseURL())
 	if err != nil {
@@ -103,7 +109,8 @@ func NewStore() *Store {
 	if pingErr != nil {
 		panic(fmt.Sprintf("failed to connect to database (is Postgres running and DATABASE_URL correct?): %v", pingErr))
 	}
-	db.SetMaxOpenConns(20)
+	db.SetMaxOpenConns(maxDBConns)
+	db.SetMaxIdleConns(maxDBConns) // the default of 2 reconnects constantly under load
 	return &Store{db: db}
 }
 
@@ -281,15 +288,32 @@ func (s *Store) ClaimSession(sessionID, token string) bool {
 //
 // Fraud scoring still runs (with its own 2s cap) and is still fail-open:
 // a scoring outage leaves the session unscored, never uncredited.
+//
+// Scoring happens before the transaction opens, so no connection or row
+// lock is held while waiting for the model (see maxDBConns). The status is
+// checked again under the lock; the first check only avoids scoring a
+// session that is already finalized.
 func (s *Store) FinalizeSession(sessionID string, gatewayConfirmedBytes, clientReportedBytes uint64) (credited int64, err error) {
+	var nodeID, status string
+	err = s.db.QueryRow(`SELECT node_id, status FROM bandwidth_sessions WHERE session_id = $1`, sessionID).Scan(&nodeID, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, errUnknownSession
+	}
+	if err != nil {
+		return 0, err
+	}
+	if status == "finalized" {
+		return 0, errSessionAlreadyFinalized
+	}
+	score, flagged, scored := scoreSessionForFraud(sessionID, nodeID, gatewayConfirmedBytes, clientReportedBytes, s)
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
 
-	var nodeID, status string
-	err = tx.QueryRow(`SELECT node_id, status FROM bandwidth_sessions WHERE session_id = $1 FOR UPDATE`, sessionID).Scan(&nodeID, &status)
+	err = tx.QueryRow(`SELECT status FROM bandwidth_sessions WHERE session_id = $1 FOR UPDATE`, sessionID).Scan(&status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, errUnknownSession
 	}
@@ -308,7 +332,6 @@ func (s *Store) FinalizeSession(sessionID string, gatewayConfirmedBytes, clientR
 		return 0, fmt.Errorf("session node lookup failed: %w", err)
 	}
 
-	score, flagged, scored := scoreSessionForFraud(sessionID, nodeID, gatewayConfirmedBytes, clientReportedBytes, s)
 	amount := creditForBytes(gatewayConfirmedBytes, earningRateMinorPerGiB)
 
 	var scoreArg, flagArg any
