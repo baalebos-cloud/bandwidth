@@ -255,6 +255,20 @@ deny() { curl -s -o /dev/null -w '%{http_code}' -m 5 -X POST "$CP/v1/admin/egres
 check "denylist add, remove, remove again, invalid name" "200 200 404 400" "$(deny "" "*.$DENY") $(deny /remove "$DENY") $(deny /remove "$DENY") $(deny "" "http://x")"
 check "relay endpoints refuse a wrong internal key" "401 401 401" "$(for p in nodes/authenticate relay/authorize relay/sessions; do curl -s -o /dev/null -w '%{http_code} ' -m 5 -X POST $CP/v1/internal/$p -H 'Authorization: Bearer wrong' -d '{}'; done | sed 's/ $//')"
 
+# Prepaid customer credit.
+topup() { curl -s -m 5 -w '\n%{http_code}' -X POST "$CP/v1/admin/enterprise/$1/topup" -H "Authorization: Bearer ${4:-$ADMIN_API_KEY}" -d "{\"AmountMinorUnits\":$2,\"BankReference\":\"$3\",\"Note\":\"suite-internal\"}"; }
+TREF="TRF$(date +%s%N)"
+check "top-up without the admin key -> 401" "401" "$(topup "$ENT_ID" 5000000 "$TREF" wrong | tail -1)"
+check "top-up for a rejected customer -> 403" "403" "$(topup "$REJ_ID" 5000000 "$TREF" | tail -1)"
+check "top-up with a zero, fractional or missing amount -> 400" "400 400 400" "$(topup "$ENT_ID" 0 "$TREF" | tail -1) $(topup "$ENT_ID" 1.5 "$TREF" | tail -1) $(topup "$ENT_ID" null "$TREF" | tail -1)"
+check "top-up -> 201" "201" "$(topup "$ENT_ID" 5000000 "$TREF" | tail -1)"
+check "same bank reference again, retyped in lower case -> 409" "409" "$(topup "$ENT_ID" 5000000 " $(echo "$TREF" | tr A-Z a-z)" | tail -1)"
+check "the customer was credited exactly once" "1" "$(curl -s -m 5 $CP/v1/enterprise/whoami -H "Authorization: Bearer $ENT_KEY" | grep -c '"CreditMinorUnits":5000000[,}]')"
+MY_TOPUPS=$(curl -s -m 5 $CP/v1/enterprise/topups -H "Authorization: Bearer $ENT_KEY")
+check "customer sees the top-up but not the internal note" "1" "$(echo "$MY_TOPUPS" | grep -q "$TREF" && ! echo "$MY_TOPUPS" | grep -q suite-internal && echo 1 || echo 0)"
+check "another customer does not see it" "[]" "$(curl -s -m 5 $CP/v1/enterprise/topups -H "Authorization: Bearer $REJ_KEY")"
+check "admin top-up list without the admin key -> 401" "401" "$(curl -s -o /dev/null -w '%{http_code}' -m 5 $CP/v1/admin/topups -H "Authorization: Bearer $ENT_KEY")"
+
 RECON=$(curl -s -m 10 $CP/v1/admin/reconciliation -H "Authorization: Bearer $ADMIN_API_KEY")
 check "ledger reconciliation reports no violations" "1" "$(echo "$RECON" | grep -q '^{"ok":true' && echo 1 || echo 0)"
 

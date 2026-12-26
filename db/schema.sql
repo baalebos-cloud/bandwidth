@@ -54,17 +54,18 @@ CREATE INDEX IF NOT EXISTS idx_enterprise_registered_ip ON enterprise_clients (r
 -- Append-only double-entry ledger. Spendable balance is always derived
 -- (SUM(credit) - SUM(debit) per account_id) — never write a balance directly.
 -- account_id is TEXT, not UUID: it holds either a user id (a caller-supplied
--- key, e.g. "user_demo_1") or one of the fixed platform account names
--- ("platform_revenue", "payout_clearing") — never a generated UUID itself.
+-- key, e.g. "user_demo_1"), a customer's credit account ("ent:<client id>")
+-- or one of the fixed platform account names ("platform_revenue",
+-- "payout_clearing", "payout_settled", "platform_cash") — never a generated UUID itself.
 CREATE TABLE IF NOT EXISTS ledger_entries (
     id BIGSERIAL PRIMARY KEY,
     entry_group_id TEXT NOT NULL,
     account_id TEXT NOT NULL,
-    account_type VARCHAR(30) NOT NULL, -- user_wallet, platform_revenue, payout_clearing
+    account_type VARCHAR(30) NOT NULL, -- user_wallet, customer_credit, platform_revenue, payout_clearing, payout_settled, platform_cash
     direction VARCHAR(6) NOT NULL CHECK (direction IN ('debit','credit')),
     amount_minor_units BIGINT NOT NULL CHECK (amount_minor_units > 0),
     currency CHAR(3) NOT NULL DEFAULT 'NGN',
-    reference_type VARCHAR(30) NOT NULL, -- bandwidth_earning, payout, payout_reversal
+    reference_type VARCHAR(30) NOT NULL, -- bandwidth_earning, payout, payout_reversal, payout_settlement, customer_topup
     reference_id TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -75,6 +76,30 @@ CREATE INDEX IF NOT EXISTS idx_ledger_account ON ledger_entries(account_id, crea
 CREATE UNIQUE INDEX IF NOT EXISTS uq_ledger_reference
     ON ledger_entries (reference_type, reference_id, account_id, direction);
 CREATE INDEX IF NOT EXISTS idx_ledger_group ON ledger_entries (entry_group_id);
+CREATE INDEX IF NOT EXISTS idx_ledger_account_entry ON ledger_entries (account_id, id) INCLUDE (direction, amount_minor_units);
+
+-- Saved balance of one account up to and including one ledger entry. A
+-- cache only: the ledger is the source of truth, and any row can be deleted.
+CREATE TABLE IF NOT EXISTS account_checkpoints (
+    account_id TEXT PRIMARY KEY,
+    through_entry_id BIGINT NOT NULL,
+    balance_minor_units BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- One row per bank transfer received from a customer. The unique reference
+-- (stored without spaces, upper case) stops a transfer being credited twice.
+CREATE TABLE IF NOT EXISTS enterprise_topups (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    enterprise_client_id UUID NOT NULL REFERENCES enterprise_clients(id),
+    amount_minor_units BIGINT NOT NULL CHECK (amount_minor_units > 0),
+    bank_reference VARCHAR(100) NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_topup_bank_reference ON enterprise_topups (bank_reference);
+CREATE INDEX IF NOT EXISTS idx_topups_enterprise ON enterprise_topups (enterprise_client_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_topups_created ON enterprise_topups (created_at);
 
 CREATE TABLE IF NOT EXISTS bandwidth_sessions (
     session_id UUID PRIMARY KEY,

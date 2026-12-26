@@ -1,6 +1,6 @@
 # Backend test suite
 
-`backend-test.sh` runs 69 real assertions against the live backend stack
+`backend-test.sh` runs 78 real assertions against the live backend stack
 — no mocking, real HTTP calls to real running services. It's the
 backend-side counterpart to `frontend/tests/ui-test.js` (which drives a
 real browser against the frontends).

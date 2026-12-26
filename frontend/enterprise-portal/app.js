@@ -17,6 +17,12 @@ function bindActions(actions){
   });
 }
 
+// Kobo to naira with thousands separators, in integer arithmetic.
+function fmtMoney(minorUnits){
+  const n = Number(minorUnits) || 0, abs = Math.abs(n);
+  return (n < 0 ? '-' : '') + '₦' + Math.floor(abs/100).toLocaleString('en-US') + '.' + String(abs%100).padStart(2, '0');
+}
+
 const DEFAULTS = { cp: 'http://127.0.0.1:8080' };
 const cfg = { cp: localStorage.getItem('ent_cp') || DEFAULTS.cp };
 // The API key is a long-lived credential: keep it in sessionStorage
@@ -87,11 +93,18 @@ async function renderConsole(){
 
   document.getElementById('c-name').textContent = c.CompanyName;
   document.getElementById('c-tier').textContent = (c.RateLimitGBDay || 5) + ' GB/day (' + (c.Tier || 'trial') + ')';
+  document.getElementById('c-credit').textContent = fmtMoney(c.CreditMinorUnits);
   document.getElementById('c-apikey').textContent = c.KYBStatus === 'approved' ? apiKey : 'sk_test_•••• (inactive until approved)';
   document.getElementById('c-curl').textContent =
 `curl -x https://gateway.bandwidthplatform.example:8443 \\
   --proxy-user "${c.KYBStatus === 'approved' ? apiKey : 'sk_test_...'}:" \\
   https://example.com`;
+
+  const { status: topupStatus, body: topups } = await fetchJSON(cfg.cp + '/v1/enterprise/topups');
+  document.getElementById('topups-body').innerHTML = topupStatus !== 200
+    ? '<tr><td colspan="3" class="empty">Could not load your top-ups.</td></tr>'
+    : topups.map(t => `<tr><td>${esc(new Date(t.CreatedAt).toLocaleDateString())}</td><td>${esc(fmtMoney(t.AmountMinorUnits))}</td><td>${esc(t.BankReference)}</td></tr>`).join('')
+      || '<tr><td colspan="3" class="empty">No top-ups yet.</td></tr>';
 
   // Scoped to this enterprise only — the portal never had, and should
   // never gain, visibility into other enterprises' traffic.

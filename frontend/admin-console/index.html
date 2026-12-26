@@ -52,9 +52,14 @@
   .trust-bar.mid i{background:var(--warn);}
   .refresh{color:var(--muted);font-size:12px;cursor:pointer;text-decoration:underline;background:none;border:none;font-family:inherit;padding:0;}
   .banner{background:var(--accent-ink);border:1px solid #C7D6E6;border-radius:4px;padding:10px 14px;font-size:12.5px;color:var(--accent);margin-bottom:18px;}
-  input,textarea{font:inherit;border:1px solid var(--line);border-radius:4px;padding:6px 9px;width:100%;}
+  input,textarea,select{font:inherit;background:#fff;border:1px solid var(--line);border-radius:4px;padding:6px 9px;width:100%;}
   .field{margin-bottom:10px;}
   .field label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px;}
+  .form-grid{display:grid;grid-template-columns:1fr 1fr;gap:4px 16px;padding:18px;}
+  .form-grid .full{grid-column:1/-1;}
+  .form-msg{font-size:12.5px;margin-left:12px;}
+  .form-msg.ok{color:var(--ok);}
+  .form-msg.bad{color:var(--bad);}
 </style>
 </head>
 <body>
@@ -70,6 +75,7 @@
   <nav>
     <div class="brand">Ops Console<small>Bandwidth Platform</small></div>
     <button data-view="queue" class="active">KYB Queue</button>
+    <button data-view="credit">Customer credit</button>
     <button data-view="nodes">Nodes</button>
     <button data-view="sessions">Sessions</button>
     <button data-view="payouts">Payouts</button>
@@ -83,6 +89,32 @@
         <table>
           <thead><tr><th>Company</th><th>Declared use case</th><th>ID</th><th>Status</th><th></th></tr></thead>
           <tbody id="queue-body"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="view-credit" style="display:none">
+      <div class="toolbar"><h1>Customer credit</h1></div>
+      <p class="sub">Record a bank transfer after you have seen it arrive. Each bank reference can be credited once, and a booking can't be edited or deleted afterwards.</p>
+      <div class="panel form-grid">
+        <div class="field"><label for="tu-customer">Customer (approved only)</label><select id="tu-customer"></select></div>
+        <div class="field"><label for="tu-amount">Amount in naira</label><input id="tu-amount" inputmode="decimal" autocomplete="off" placeholder="50,000.00" /></div>
+        <div class="field"><label for="tu-reference">Bank reference</label><input id="tu-reference" autocomplete="off" maxlength="100" /></div>
+        <div class="field"><label for="tu-note">Internal note (optional, never shown to the customer)</label><input id="tu-note" autocomplete="off" maxlength="500" /></div>
+        <div class="full"><button class="btn primary" id="tu-submit">Credit customer</button><span class="form-msg" id="tu-message" role="status"></span></div>
+      </div>
+      <div class="toolbar"><h2>Balances</h2></div>
+      <div class="panel">
+        <table>
+          <thead><tr><th>Customer</th><th>ID</th><th>Status</th><th>Credit left</th></tr></thead>
+          <tbody id="credit-body"><tr><td colspan="4" class="empty">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <div class="toolbar"><h2>Latest top-ups</h2></div>
+      <div class="panel">
+        <table>
+          <thead><tr><th>Date</th><th>Customer</th><th>Amount</th><th>Bank reference</th><th>Note</th></tr></thead>
+          <tbody id="topups-body"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
         </table>
       </div>
     </div>

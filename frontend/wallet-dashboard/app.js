@@ -106,7 +106,9 @@ async function fetchJSON(url, opts = {}){
 
 async function loadWallet(){
   const w = await fetchJSON(cfg.cp + '/v1/wallet/' + cfg.userId);
-  const [whole, cents] = naira(w.balance_minor_units || 0).replace('₦','').split('.');
+  // On an error keep the last balance on screen: 0 would look like lost money.
+  if (!Number.isInteger(w.balance_minor_units)) return;
+  const [whole, cents] = naira(w.balance_minor_units).replace('₦','').split('.');
   document.getElementById('balance').innerHTML = '₦' + esc(whole) + '<small>.' + esc(cents||'00') + '</small>';
 }
 

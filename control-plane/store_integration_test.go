@@ -114,7 +114,7 @@ func TestFinalizeIsIdempotentUnderConcurrency(t *testing.T) {
 	if okCount != 1 || dupCount != 9 {
 		t.Fatalf("want 1 finalize + 9 already-finalized, got %d + %d", okCount, dupCount)
 	}
-	if got, want := s.Balance(userID), int64(earningRateMinorPerGiB); got != want {
+	if got, want := mustBalance(t, s, userID), int64(earningRateMinorPerGiB); got != want {
 		t.Fatalf("balance %d, want exactly one credit of %d", got, want)
 	}
 }
@@ -123,8 +123,8 @@ func TestZeroByteSessionCreditsNothing(t *testing.T) {
 	s := testStore(t)
 	userID, nodeID := fundedUser(t, s, 0)
 	credited, err := s.FinalizeSession(newApprovedSession(t, s, nodeID), 0, 0)
-	if err != nil || credited != 0 || s.Balance(userID) != 0 {
-		t.Fatalf("credited=%d err=%v balance=%d; a 0-byte session must earn nothing", credited, err, s.Balance(userID))
+	if err != nil || credited != 0 || mustBalance(t, s, userID) != 0 {
+		t.Fatalf("credited=%d err=%v balance=%d; a 0-byte session must earn nothing", credited, err, mustBalance(t, s, userID))
 	}
 }
 
@@ -151,7 +151,7 @@ func TestSessionTokenAdmitsOneConnection(t *testing.T) {
 func TestConcurrentPayoutsCannotOverdraw(t *testing.T) {
 	s := testStore(t)
 	userID, _ := fundedUser(t, s, 1) // balance = one GiB of earnings
-	bal := s.Balance(userID)
+	bal := mustBalance(t, s, userID)
 	amount := bal*2/3 + 1 // only one of these fits
 
 	var wg sync.WaitGroup
@@ -178,7 +178,7 @@ func TestConcurrentPayoutsCannotOverdraw(t *testing.T) {
 	if created != 1 || refused != 19 {
 		t.Fatalf("want 1 created + 19 refused, got %d + %d", created, refused)
 	}
-	if got := s.Balance(userID); got != bal-amount || got < 0 {
+	if got := mustBalance(t, s, userID); got != bal-amount || got < 0 {
 		t.Fatalf("balance %d, want %d", got, bal-amount)
 	}
 }
@@ -186,7 +186,7 @@ func TestConcurrentPayoutsCannotOverdraw(t *testing.T) {
 func TestLegacyReserveCannotOverdraw(t *testing.T) {
 	s := testStore(t)
 	userID, _ := fundedUser(t, s, 1)
-	bal := s.Balance(userID)
+	bal := mustBalance(t, s, userID)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	ok := 0
@@ -202,15 +202,15 @@ func TestLegacyReserveCannotOverdraw(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	if ok != 1 || s.Balance(userID) != 0 {
-		t.Fatalf("%d reservations of the full balance succeeded, balance now %d", ok, s.Balance(userID))
+	if ok != 1 || mustBalance(t, s, userID) != 0 {
+		t.Fatalf("%d reservations of the full balance succeeded, balance now %d", ok, mustBalance(t, s, userID))
 	}
 }
 
 func TestLegacyReverseOnlyOncePerReservation(t *testing.T) {
 	s := testStore(t)
 	userID, _ := fundedUser(t, s, 1)
-	bal := s.Balance(userID)
+	bal := mustBalance(t, s, userID)
 	ref := "legacy-rev-" + randomHex(4)
 	if err := s.ReverseForPayout(userID, 10, "never-reserved-"+randomHex(4)); err == nil {
 		t.Fatal("reversal without a reservation succeeded (would create money)")
@@ -227,7 +227,7 @@ func TestLegacyReverseOnlyOncePerReservation(t *testing.T) {
 	if err := s.ReverseForPayout(userID, 100, ref); !errors.Is(err, errDuplicateBooking) {
 		t.Fatalf("second reversal: want errDuplicateBooking, got %v", err)
 	}
-	if got := s.Balance(userID); got != bal {
+	if got := mustBalance(t, s, userID); got != bal {
 		t.Fatalf("balance %d, want original %d", got, bal)
 	}
 }
@@ -235,7 +235,7 @@ func TestLegacyReverseOnlyOncePerReservation(t *testing.T) {
 func TestPayoutIdempotencyKey(t *testing.T) {
 	s := testStore(t)
 	userID, _ := fundedUser(t, s, 1)
-	bal := s.Balance(userID)
+	bal := mustBalance(t, s, userID)
 	in := CreatePayoutInput{UserID: userID, IdempotencyKey: "same-key", Rail: "vtu", Phone: "08030000000", Network: "MTN", Amount: 500}
 	p1, created1, err := s.CreatePayout(in)
 	if err != nil || !created1 {
@@ -245,7 +245,7 @@ func TestPayoutIdempotencyKey(t *testing.T) {
 	if err != nil || created2 || p2.ID != p1.ID {
 		t.Fatalf("replay: created=%v id=%s err=%v (want original %s)", created2, p2.ID, err, p1.ID)
 	}
-	if got := s.Balance(userID); got != bal-500 {
+	if got := mustBalance(t, s, userID); got != bal-500 {
 		t.Fatalf("replay reserved twice: balance %d", got)
 	}
 	in.Amount = 600
@@ -257,7 +257,7 @@ func TestPayoutIdempotencyKey(t *testing.T) {
 func TestPayoutTransitionsMoveMoneyExactlyOnce(t *testing.T) {
 	s := testStore(t)
 	userID, _ := fundedUser(t, s, 1)
-	bal := s.Balance(userID)
+	bal := mustBalance(t, s, userID)
 
 	// failed: funds return once, and only once.
 	pf, _, _ := s.CreatePayout(CreatePayoutInput{UserID: userID, IdempotencyKey: "f", Rail: "vtu", Amount: 300})
@@ -270,7 +270,7 @@ func TestPayoutTransitionsMoveMoneyExactlyOnce(t *testing.T) {
 	if _, err := s.TransitionPayout(TransitionInput{ID: pf.ID, From: "submitted", To: "failed"}); !errors.Is(err, errPayoutTransition) {
 		t.Fatalf("second failure transition: want errPayoutTransition, got %v", err)
 	}
-	if got := s.Balance(userID); got != bal {
+	if got := mustBalance(t, s, userID); got != bal {
 		t.Fatalf("after failed payout balance %d, want %d", got, bal)
 	}
 
@@ -289,7 +289,7 @@ func TestPayoutTransitionsMoveMoneyExactlyOnce(t *testing.T) {
 	if _, err := s.TransitionPayout(TransitionInput{ID: ps.ID, From: "success", To: "failed"}); err == nil {
 		t.Fatal("success -> failed must not be an allowed edge")
 	}
-	if got := s.Balance(userID); got != bal-400 {
+	if got := mustBalance(t, s, userID); got != bal-400 {
 		t.Fatalf("after successful payout balance %d, want %d", got, bal-400)
 	}
 

@@ -73,6 +73,24 @@ var reconciliationQueries = []struct{ name, description, query string }{
 	{"negative_user_balance", "no user wallet may go below zero",
 		`SELECT account_id FROM ledger_entries WHERE account_type='user_wallet' GROUP BY account_id
 		 HAVING SUM(CASE WHEN direction='credit' THEN amount_minor_units ELSE -amount_minor_units END) < 0`},
+	{"negative_customer_credit", "no customer may go below zero credit",
+		`SELECT account_id FROM ledger_entries WHERE account_type='customer_credit' GROUP BY account_id
+		 HAVING SUM(CASE WHEN direction='credit' THEN amount_minor_units ELSE -amount_minor_units END) < 0`},
+	{"topup_not_credited", "every recorded top-up must be credited to its customer, for the same amount",
+		`SELECT t.id::text FROM enterprise_topups t
+		 LEFT JOIN ledger_entries l ON l.reference_type='customer_topup' AND l.reference_id=t.id::text
+		      AND l.account_id='ent:' || t.enterprise_client_id AND l.direction='credit'
+		 WHERE l.id IS NULL OR l.amount_minor_units <> t.amount_minor_units`},
+	{"credit_without_topup", "customer credit may only come from a recorded top-up",
+		`SELECT l.reference_id FROM ledger_entries l
+		 LEFT JOIN enterprise_topups t ON t.id::text = l.reference_id AND l.account_id = 'ent:' || t.enterprise_client_id
+		 WHERE l.account_type='customer_credit' AND l.direction='credit'
+		   AND (l.reference_type <> 'customer_topup' OR t.id IS NULL)`},
+	{"checkpoint_mismatch", "a saved balance must equal the full ledger history up to its entry",
+		`SELECT c.account_id FROM account_checkpoints c
+		 LEFT JOIN ledger_entries l ON l.account_id = c.account_id AND l.id <= c.through_entry_id
+		 GROUP BY c.account_id, c.balance_minor_units
+		 HAVING c.balance_minor_units <> COALESCE(SUM(CASE WHEN l.direction='credit' THEN l.amount_minor_units ELSE -l.amount_minor_units END), 0)`},
 	{"clearing_mismatch", "payout_clearing must equal the reserved funds of payouts still in flight (legacy reserve-only references included)",
 		`SELECT 'payout_clearing' WHERE
 		   COALESCE((SELECT SUM(CASE WHEN direction='credit' THEN amount_minor_units ELSE -amount_minor_units END)

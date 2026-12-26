@@ -16,6 +16,11 @@ const cfg = {
 };
 
 function fmtNaira(minorUnits){ return '₦' + (minorUnits/100).toFixed(2); }
+// Kobo to naira with thousands separators, in integer arithmetic.
+function fmtMoney(minorUnits){
+  const n = Number(minorUnits) || 0, abs = Math.abs(n);
+  return (n < 0 ? '-' : '') + '₦' + Math.floor(abs/100).toLocaleString('en-US') + '.' + String(abs%100).padStart(2, '0');
+}
 function truncate(s, n=18){ s = String(s ?? ''); return esc(s.length > n ? s.slice(0, n) + '…' : s); }
 function pill(status){ return `<span class="pill ${esc(status)}">${esc(status)}</span>`; }
 
@@ -94,6 +99,82 @@ async function reject(id){
   loadQueue();
 }
 
+// "50,000.50" -> 5000050. Returns null for anything that is not plainly an
+// amount, so a typo is never rounded or guessed into money.
+function parseNaira(text){
+  const m = /^(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?$/.exec(text.trim());
+  if (!m) return null;
+  const minor = Number(m[1].replace(/,/g, '')) * 100 + Number((m[2] || '').padEnd(2, '0'));
+  return Number.isSafeInteger(minor) && minor > 0 ? minor : null;
+}
+
+async function loadCredit(){
+  const [clients, topups] = await Promise.all([
+    fetchJSON(cfg.cp + '/v1/enterprise'), fetchJSON(cfg.cp + '/v1/admin/topups')]);
+
+  if (Array.isArray(clients)){
+    // Rebuilt on every refresh: keep whatever the admin had selected.
+    const select = document.getElementById('tu-customer');
+    const chosen = select.value;
+    select.innerHTML = '<option value="">Choose a customer</option>' + clients.filter(c => c.KYBStatus === 'approved')
+      .map(c => `<option value="${esc(c.ID)}">${esc(c.CompanyName)} (${esc(String(c.ID).slice(0, 8))})</option>`).join('');
+    select.value = chosen;
+    if (select.selectedIndex < 0) select.value = '';
+  }
+  document.getElementById('credit-body').innerHTML = !Array.isArray(clients)
+    ? '<tr><td colspan="4" class="empty">Could not load balances.</td></tr>'
+    : clients.map(c => `
+    <tr>
+      <td>${esc(c.CompanyName)}</td>
+      <td class="mono">${truncate(c.ID)}</td>
+      <td>${pill(c.KYBStatus)}</td>
+      <td class="mono">${esc(fmtMoney(c.CreditMinorUnits))}</td>
+    </tr>`).join('') || '<tr><td colspan="4" class="empty">No enterprise clients registered yet.</td></tr>';
+  document.getElementById('topups-body').innerHTML = !Array.isArray(topups)
+    ? '<tr><td colspan="5" class="empty">Could not load top-ups.</td></tr>'
+    : topups.map(t => `
+    <tr>
+      <td>${esc(new Date(t.CreatedAt).toLocaleString())}</td>
+      <td>${esc(t.CompanyName)}</td>
+      <td class="mono">${esc(fmtMoney(t.AmountMinorUnits))}</td>
+      <td class="mono">${esc(t.BankReference)}</td>
+      <td>${esc(t.Note || '—')}</td>
+    </tr>`).join('') || '<tr><td colspan="5" class="empty">No top-ups yet.</td></tr>';
+}
+
+async function submitTopUp(){
+  const el = id => document.getElementById(id);
+  const message = (text, ok) => { el('tu-message').textContent = text; el('tu-message').className = 'form-msg ' + (ok ? 'ok' : 'bad'); };
+  const id = el('tu-customer').value;
+  const amount = parseNaira(el('tu-amount').value);
+  const reference = el('tu-reference').value.trim();
+  if (!id) return message('Choose a customer.');
+  if (amount === null) return message('Enter the amount in naira, for example 50,000.00.');
+  if (!reference) return message('Enter the bank reference.');
+  const customer = el('tu-customer').selectedOptions[0].textContent;
+  if (!confirm(`Credit ${fmtMoney(amount)} to ${customer}?\nBank reference: ${reference}\nThis can't be edited or deleted afterwards.`)) return;
+
+  el('tu-submit').disabled = true;
+  message('');
+  const res = await fetchJSON(cfg.cp + '/v1/admin/enterprise/' + encodeURIComponent(id) + '/topup', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ AmountMinorUnits: amount, BankReference: reference, Note: el('tu-note').value })
+  });
+  el('tu-submit').disabled = false;
+  if (res.ID){
+    message(`Credited ${fmtMoney(res.AmountMinorUnits)} to ${res.CompanyName}.`, true);
+    ['tu-amount', 'tu-reference', 'tu-note'].forEach(f => { el(f).value = ''; });
+  } else if (res.existing){
+    message(`Not credited: this reference was already used for ${fmtMoney(res.existing.AmountMinorUnits)} to ${res.existing.CompanyName}.`);
+  } else if (res.__error){
+    message('No answer from the control plane. Check the list below before trying again.');
+  } else {
+    message(res.error || 'Top-up failed.');
+  }
+  loadCredit();
+}
+document.getElementById('tu-submit').addEventListener('click', submitTopUp);
+
 async function loadNodes(){
   const nodes = await fetchJSON(cfg.cp + '/v1/nodes');
   const body = document.getElementById('nodes-body');
@@ -144,13 +225,13 @@ async function loadPayouts(){
     </tr>`).join('');
 }
 
-function loadAll(){ loadQueue(); loadNodes(); loadSessions(); loadPayouts(); }
+function loadAll(){ loadQueue(); loadCredit(); loadNodes(); loadSessions(); loadPayouts(); }
 
 document.querySelectorAll('nav button[data-view]').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('nav button[data-view]').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
-    ['queue','nodes','sessions','payouts','settings'].forEach(v => {
+    ['queue','credit','nodes','sessions','payouts','settings'].forEach(v => {
       document.getElementById('view-' + v).style.display = (v === btn.dataset.view) ? 'block' : 'none';
     });
   });

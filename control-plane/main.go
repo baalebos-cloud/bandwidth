@@ -57,6 +57,7 @@ func main() {
 	// --- Enterprise-authenticated (Bearer: that enterprise's own API key) ---
 	mux.HandleFunc("GET /v1/enterprise/whoami", requireEnterpriseAuth(store, handleEnterpriseWhoAmI))
 	mux.HandleFunc("GET /v1/sessions/mine", requireEnterpriseAuth(store, handleListMySessions))
+	mux.HandleFunc("GET /v1/enterprise/topups", requireEnterpriseAuth(store, handleListMyTopUps))
 
 	// --- Admin-authenticated (Bearer: ADMIN_API_KEY) ---
 	mux.HandleFunc("GET /v1/nodes", requireAdminAuth(handleListNodes))
@@ -65,6 +66,9 @@ func main() {
 	mux.HandleFunc("GET /v1/enterprise", requireAdminAuth(handleListEnterprise))
 	mux.HandleFunc("GET /v1/sessions/list", requireAdminAuth(handleListSessions))
 	mux.HandleFunc("GET /v1/admin/reconciliation", requireAdminAuth(handleReconciliation))
+
+	mux.HandleFunc("POST /v1/admin/enterprise/{id}/topup", requireAdminAuth(handleTopUp))
+	mux.HandleFunc("GET /v1/admin/topups", requireAdminAuth(handleListTopUps))
 
 	mux.HandleFunc("GET /v1/admin/egress-denylist", requireAdminAuth(handleListDeniedDomains))
 	mux.HandleFunc("POST /v1/admin/egress-denylist", requireAdminAuth(handleAddDeniedDomain))
@@ -347,7 +351,13 @@ func handleWallet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 403, map[string]string{"error": "cannot view another user's wallet"})
 		return
 	}
-	bal := store.Balance(authedUserID)
+	bal, err := store.AccountBalance(authedUserID)
+	if err != nil {
+		// Never show a wallet as empty because the database is struggling.
+		log.Printf("wallet balance failed: %v", err)
+		writeJSON(w, 503, map[string]string{"error": "balance temporarily unavailable"})
+		return
+	}
 	writeJSON(w, 200, map[string]any{"user_id": authedUserID, "balance_minor_units": bal, "currency": "NGN"})
 }
 
