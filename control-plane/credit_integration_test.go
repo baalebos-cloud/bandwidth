@@ -308,3 +308,29 @@ func TestReconciliationCatchesCreditProblems(t *testing.T) {
 		}
 	}
 }
+
+// Rolling the migration back and forward must not forget which transfers
+// were credited, or they could be credited again.
+func TestTopUpsSurviveMigrationRollback(t *testing.T) {
+	s := testStore(t)
+	id, ref := approvedCustomer(t, s), "ROLL-"+randomHex(6)
+	if _, err := s.TopUpCustomer(id, 700, ref, ""); err != nil {
+		t.Fatal(err)
+	}
+	m, err := newMigrator(s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Migrate(5); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Up(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.TopUpCustomer(id, 700, ref, ""); !errors.Is(err, errDuplicateTopUp) {
+		t.Errorf("after a rollback the same transfer gave %v, want a duplicate", err)
+	}
+	if v := violations(t, s, "credit_without_topup"); len(v) != 0 {
+		t.Errorf("credit lost its top-up record: %v", v)
+	}
+}
