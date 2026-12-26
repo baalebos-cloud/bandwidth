@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"sort"
 	"strconv"
 
 	"github.com/lib/pq"
@@ -20,7 +21,21 @@ const (
 	// amount out of payout_clearing into this account, so payout_clearing
 	// only ever holds funds for payouts that are still in flight.
 	accountPayoutSettled = "payout_settled"
+	// accountPlatformCash is the other side of customer top-ups. Its debit
+	// balance is the total customers have paid in by bank transfer.
+	accountPlatformCash = "platform_cash"
 )
+
+// isPlatformAccount separates the shared platform accounts, which nearly
+// every booking touches and which are therefore never locked, from the
+// wallets and customer accounts, which always are.
+func isPlatformAccount(accountID string) bool {
+	switch accountID {
+	case accountPlatformRevenue, accountPayoutClearing, accountPayoutSettled, accountPlatformCash:
+		return true
+	}
+	return false
+}
 
 var (
 	errInsufficientBalance = errors.New("insufficient balance")
@@ -68,12 +83,62 @@ func lockAccount(tx *sql.Tx, accountID string) error {
 	return err
 }
 
+// checkpointAfterEntries is how many entries an account may collect after
+// its last checkpoint before the next balance read saves a new one.
+var checkpointAfterEntries int64 = 500
+
+// accountState is a balance together with what a checkpoint of it needs.
+type accountState struct {
+	balance   int64
+	lastEntry int64 // newest entry included in balance
+	tail      int64 // entries added up on top of the checkpoint
+}
+
+type rowQuerier interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// readAccount adds the entries after the account's checkpoint to the saved
+// balance. Two statements are safe: a checkpoint stays correct after a newer
+// one replaces it, because the entries it covers never change. They are also
+// faster than one, because Postgres plans the second knowing the entry id.
+func readAccount(q rowQuerier, accountID string) (st accountState, err error) {
+	var through, saved int64
+	err = q.QueryRow(`SELECT through_entry_id, balance_minor_units FROM account_checkpoints WHERE account_id = $1`,
+		accountID).Scan(&through, &saved)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return st, err
+	}
+	err = q.QueryRow(
+		`SELECT COALESCE(SUM(CASE WHEN direction='credit' THEN amount_minor_units ELSE -amount_minor_units END), 0),
+		        COALESCE(MAX(id), 0), COUNT(*)
+		   FROM ledger_entries WHERE account_id = $1 AND id > $2`,
+		accountID, through).Scan(&st.balance, &st.lastEntry, &st.tail)
+	st.balance += saved
+	return st, err
+}
+
+// balanceTx reads a balance inside a transaction that already holds the
+// account's lock, and saves a checkpoint when enough entries have built up.
+//
+// Entry ids are handed out before commit, so a checkpoint is only correct if
+// no other transaction can still commit an older entry for the account. The
+// lock guarantees that, because bookPair takes it for every booking.
 func balanceTx(tx *sql.Tx, accountID string) (int64, error) {
-	var bal sql.NullInt64
-	err := tx.QueryRow(
-		`SELECT SUM(CASE WHEN direction='credit' THEN amount_minor_units ELSE -amount_minor_units END)
-		 FROM ledger_entries WHERE account_id = $1`, accountID).Scan(&bal)
-	return bal.Int64, err
+	st, err := readAccount(tx, accountID)
+	if err != nil {
+		return 0, err
+	}
+	if st.tail >= checkpointAfterEntries && st.tail > 0 && !isPlatformAccount(accountID) {
+		_, err = tx.Exec(
+			`INSERT INTO account_checkpoints (account_id, through_entry_id, balance_minor_units)
+			 VALUES ($1, $2, $3)
+			 ON CONFLICT (account_id) DO UPDATE
+			    SET through_entry_id = EXCLUDED.through_entry_id,
+			        balance_minor_units = EXCLUDED.balance_minor_units, created_at = now()`,
+			accountID, st.lastEntry, st.balance)
+	}
+	return st.balance, err
 }
 
 // testHookAfterBalanceCheck runs between reading a balance and booking
@@ -89,9 +154,23 @@ type ledgerLeg struct {
 // and credited to `credit`, both tagged with the same reference. The
 // unique index on (reference_type, reference_id, account_id, direction)
 // turns a replay into errDuplicateBooking instead of a second booking.
+//
+// It locks the wallet or customer account on either side itself, so no
+// booking can slip past a checkpoint (see balanceTx). The lock is
+// re-entrant: callers that check a balance first already hold it.
 func bookPair(tx *sql.Tx, debit, credit ledgerLeg, amount int64, referenceType, referenceID string) error {
 	if amount <= 0 {
 		return errInvalidAmount
+	}
+	accounts := []string{debit.account, credit.account}
+	sort.Strings(accounts) // one fixed order, so two bookings can't deadlock
+	for _, a := range accounts {
+		if isPlatformAccount(a) {
+			continue
+		}
+		if err := lockAccount(tx, a); err != nil {
+			return err
+		}
 	}
 	groupID := randomHex(16)
 	const q = `INSERT INTO ledger_entries (entry_group_id, account_id, account_type, direction, amount_minor_units, currency, reference_type, reference_id)
@@ -113,10 +192,18 @@ func mapLedgerErr(err error) error {
 	return err
 }
 
+// customerAccount is the ledger account holding a customer's prepaid credit.
+func customerAccount(enterpriseID string) string { return "ent:" + enterpriseID }
+
+func customerLeg(enterpriseID string) ledgerLeg {
+	return ledgerLeg{customerAccount(enterpriseID), "customer_credit"}
+}
+
 func userLeg(userID string) ledgerLeg { return ledgerLeg{userID, "user_wallet"} }
 
 var (
 	platformRevenueLeg = ledgerLeg{accountPlatformRevenue, "platform_revenue"}
 	payoutClearingLeg  = ledgerLeg{accountPayoutClearing, "payout_clearing"}
 	payoutSettledLeg   = ledgerLeg{accountPayoutSettled, "payout_settled"}
+	platformCashLeg    = ledgerLeg{accountPlatformCash, "platform_cash"}
 )

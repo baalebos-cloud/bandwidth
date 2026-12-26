@@ -43,8 +43,8 @@ than assumed from prior sessions:
 
 | Suite | Result |
 |---|---|
-| Backend (`scripts/backend-test.sh`) — 69 assertions (incl. the live relay checks) | **69/69 passed** |
-| Frontend real-browser tests (`frontend/tests/ui-test.js`) — 21 assertions (incl. a stored-XSS probe) | **21/21 passed**, zero console/page errors |
+| Backend (`scripts/backend-test.sh`) — 78 assertions (incl. the live relay checks) | **78/78 passed** |
+| Frontend real-browser tests (`frontend/tests/ui-test.js`) — 26 assertions (incl. a stored-XSS probe) | **26/26 passed**, zero console/page errors |
 | WireGuard standalone tunnel | Fresh keys, fresh interfaces, real encrypted ICMP traffic, 0% packet loss |
 | VTpass adapter | Fails cleanly (not silently) with no credentials configured; rejects an unsupported network before attempting any network call |
 | Fraud model | Retrains reproducibly (fixed seed) to the same 0.9991 ROC-AUC |
@@ -158,6 +158,31 @@ treat these as relative figures, not capacity promises.
   queue.
 - **Only one gateway can run usefully**: its node list is in memory.
 
+## Customer credit (Phase 3b-1)
+
+Customers pay by bank transfer. An admin records each transfer in the admin
+console (or `POST /v1/admin/enterprise/{id}/topup` with `AmountMinorUnits`,
+`BankReference` and an optional internal `Note`), and the customer sees the
+credit and its top-ups in the portal. **Traffic is not charged against
+credit yet**; that is Phase 3b-2.
+
+- **A bank reference is credited once, ever**, for any customer. Spaces and
+  letter case are ignored. A repeat gets `409` with the original top-up, so
+  after a timeout it is safe to send the same request again.
+- **Only approved customers can be credited**, and never more than NGN 100
+  million at a time. A booking can't be edited or deleted, and there is no
+  correction endpoint yet, so check the amount before confirming.
+- **The money is in the ledger**: debit `platform_cash`, credit
+  `ent:<customer id>`, in the same transaction as the top-up record.
+- **Balances are read from checkpoints.** After 500 new entries the next
+  balance read saves a balance in `account_checkpoints`, and later reads add
+  up only what came after it. Reading an account with 1 million entries took
+  about 6 ms instead of 122 ms. The table is a cache: deleting any row is safe.
+- **Every wallet and customer booking must go through `bookPair()`**, which
+  takes the account's lock. An insert that skips it can commit behind a
+  checkpoint and vanish from the balance. Reconciliation compares every
+  checkpoint with the full history to catch that.
+
 ## Money-movement guarantees (Phase 1)
 
 All of these are covered by database integration tests in
@@ -190,7 +215,8 @@ Postgres) and by section 11 of `scripts/backend-test.sh`:
 - **Reconciliation.** `make reconcile` (or `GET /v1/admin/reconciliation`)
   checks that entry groups balance, every payout has its reservation,
   failed payouts are reversed, successful ones settled, no payout is both,
-  no session is credited twice and no wallet is negative.
+  no session is credited twice, no wallet or customer is negative, every
+  top-up is credited exactly once and every checkpoint matches the history.
 
 ## Authentication
 
@@ -287,7 +313,7 @@ client) and Node 20+ (for the browser suite).
 make env certs   # generate .env (random secrets, APP_ENV=dev) and the demo TLS cert
 make up          # build all images, run migrations, start everything, wait for healthchecks
 make test-unit   # Go/Node/Python unit tests (no stack needed)
-make test-e2e    # backend suite (69 assertions, needs internet access) + browser suite (21 assertions)
+make test-e2e    # backend suite (78 assertions, needs internet access) + browser suite (26 assertions)
 make schema-check
 make down        # or `make clean` to also drop the database volume
 ```
@@ -467,7 +493,7 @@ Three separate apps for three different audiences, styled accordingly:
 - **Admin console** (`frontend/admin-console`) — internal ops tool. Dense
   tables, muted compliance-toned palette, monospace for every ID and byte
   count. KYB queue, node trust scores, session ledger with the ML fraud
-  score column, payout reconciliation.
+  score column, customer top-ups and balances, payout reconciliation.
 - **Wallet dashboard** (`frontend/wallet-dashboard`) — consumer-facing,
   mobile-first, warm palette. The balance is the dominant visual element;
   redemption uses plain language, not platform jargon.
@@ -588,7 +614,8 @@ or "the right API calls return the right JSON."
   credentials available here.
 - **No SMS delivery** — outside `APP_ENV=dev` login is impossible until
   Twilio is wired in (Phase 3).
-- **Customers are not charged for traffic yet** (milestone 3b), and the
+- **Customers are not charged for traffic yet** (milestone 3b-2; top-ups
+  and balances exist), and the
   other limits listed under "The relay (Phase 3a)".
 - No OS-level sandboxing of the node and no threat-intel feed for the
   domain denylist — specified in `docs/bandwidth-monetization-blueprint.md` §2,
@@ -603,7 +630,7 @@ or "the right API calls return the right JSON."
 1. Update the Android and iOS clients for the new auth flow (OTP login,
    enterprise-keyed sessions) — they're the one piece of client code not
    yet consistent with how the Rust client and web frontends now work.
-2. The rest of Phase 3, per its design doc: prepaid credits (3b), opaque
+2. The rest of Phase 3, per its design doc: charging customers for traffic (3b-2), opaque
    user ids and Twilio SMS (3c), the deployment pipeline (3d).
 3. Get real VTpass sandbox credentials and verify `payout-engine/providers/vtpass.js`
    against the actual API before considering VTU wiring done, not just code-complete.

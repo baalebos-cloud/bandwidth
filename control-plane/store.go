@@ -50,7 +50,9 @@ type EnterpriseClient struct {
 	// database keeps a SHA-256 hash, so the key cannot be shown again.
 	APIKey       string `json:",omitempty"`
 	APIKeyPrefix string
-	CreatedAt    time.Time
+	// CreditMinorUnits is the customer's prepaid balance, from the ledger.
+	CreditMinorUnits int64
+	CreatedAt        time.Time
 }
 
 type BandwidthSession struct {
@@ -364,13 +366,35 @@ func (s *Store) FinalizeSession(sessionID string, gatewayConfirmedBytes, clientR
 	return amount, tx.Commit()
 }
 
-func (s *Store) Balance(accountID string) int64 {
-	var bal sql.NullInt64
-	row := s.db.QueryRow(
-		`SELECT SUM(CASE WHEN direction='credit' THEN amount_minor_units ELSE -amount_minor_units END)
-		 FROM ledger_entries WHERE account_id = $1`, accountID)
-	row.Scan(&bal)
-	return bal.Int64
+// AccountBalance returns a wallet's or customer's balance. If many entries
+// have built up since the last checkpoint it first saves a new one, so the
+// next read is short; failing to save one never fails the read.
+func (s *Store) AccountBalance(accountID string) (int64, error) {
+	st, err := readAccount(s.db, accountID)
+	if err != nil {
+		return 0, err
+	}
+	if st.tail >= checkpointAfterEntries && !isPlatformAccount(accountID) {
+		if err := s.checkpointAccount(accountID); err != nil {
+			log.Printf("checkpoint %s: %v", accountID, err)
+		}
+	}
+	return st.balance, nil
+}
+
+func (s *Store) checkpointAccount(accountID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := lockAccount(tx, accountID); err != nil {
+		return err
+	}
+	if _, err := balanceTx(tx, accountID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ReserveForPayout (legacy internal endpoint) moves funds from a user's

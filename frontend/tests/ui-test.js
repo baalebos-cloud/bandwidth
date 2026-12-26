@@ -32,6 +32,17 @@ async function withPage(browser, testFn) {
     body: JSON.stringify({ CompanyName: XSS_NAME, UseCase: 'ui-test stored XSS probe' }),
   });
 
+  // An approved customer for the top-up form.
+  const CREDIT_NAME = `Credit Co ${Date.now()}`;
+  const creditCustomer = await (await fetch('http://localhost:8080/v1/enterprise/register', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ CompanyName: CREDIT_NAME, UseCase: 'ui-test top-up' }),
+  })).json();
+  await fetch('http://localhost:8080/v1/enterprise/approve', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ADMIN_KEY}` },
+    body: JSON.stringify({ ID: creditCustomer.ID }),
+  });
+
   // -------------------------------------------------------------------
   // ADMIN CONSOLE
   // -------------------------------------------------------------------
@@ -70,6 +81,34 @@ async function withPage(browser, testFn) {
     const xssFired = await page.evaluate(() => window.__xss);
     record('admin: markup in a company name is shown as text, never executed',
       xssFired === undefined && (queueText || '').includes(XSS_NAME));
+
+    // Customer credit: a bad amount, a real top-up, then the same reference.
+    await page.click('nav button[data-view="credit"]');
+    const reference = `UI-${Date.now()}`;
+    const dialogs = [];
+    const acceptDialog = async (d) => { dialogs.push(d.message()); await d.accept(); };
+    page.on('dialog', acceptDialog);
+    const submitTopUp = async (amount) => {
+      await page.selectOption('#tu-customer', creditCustomer.ID);
+      await page.fill('#tu-amount', amount);
+      await page.fill('#tu-reference', reference);
+      await page.click('#tu-submit');
+      await page.waitForFunction(() => document.getElementById('tu-message').textContent !== '' && !document.getElementById('tu-submit').disabled);
+      return page.textContent('#tu-message');
+    };
+    const badAmount = await submitTopUp('50,00');
+    record('admin: a mistyped amount is refused before asking', badAmount.includes('Enter the amount') && dialogs.length === 0, badAmount);
+    const credited = await submitTopUp('50,000.50');
+    record('admin: top-up is confirmed and credited', credited.includes('Credited ₦50,000.50') && dialogs.length === 1 && dialogs[0].includes(CREDIT_NAME), credited);
+    await page.waitForTimeout(500);
+    const creditRow = await page.locator('#credit-body tr', { hasText: CREDIT_NAME }).textContent();
+    record('admin: customer balance shows the top-up', creditRow.includes('₦50,000.50'), creditRow.replace(/\s+/g, ' '));
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/03b-admin-credit.png`, fullPage: true });
+    const repeated = await submitTopUp('50,000.50');
+    record('admin: the same bank reference is refused', repeated.includes('Not credited'), repeated);
+    page.off('dialog', acceptDialog);
+    // The refusal is a deliberate 409, which Chrome logs as an error.
+    consoleErrors.splice(0, consoleErrors.length, ...consoleErrors.filter((e) => !e.includes('409')));
 
     // Click into Nodes tab.
     await page.click('nav button[data-view="nodes"]');
@@ -157,6 +196,18 @@ async function withPage(browser, testFn) {
 
     const bannerText = await page.textContent('#kyb-banner');
     record('enterprise: KYB pending banner shown before approval', bannerText && bannerText.includes('Pending'), bannerText);
+
+    // The customer credited in the admin flow above, signing in by key.
+    await page.click('[data-action="logout"]');
+    await page.click('[data-action="showConsoleLookup"]');
+    await page.fill('#lookup-key', creditCustomer.APIKey);
+    await page.click('#lookup-submit');
+    await page.waitForTimeout(1000);
+    const creditLeft = await page.textContent('#c-credit');
+    const topupRows = await page.locator('#topups-body tr').allTextContents();
+    record('enterprise: customer sees credit left and its one top-up',
+      creditLeft === '₦50,000.50' && topupRows.length === 1 && topupRows[0].includes('UI-'), `${creditLeft} / ${topupRows}`);
+    await page.screenshot({ path: `${SCREENSHOT_DIR}/11-enterprise-credit.png`, fullPage: true });
 
     record('enterprise: no console errors during flow', consoleErrors.length === 0, consoleErrors.join(' | '));
     record('enterprise: no page errors during flow', pageErrors.length === 0, pageErrors.join(' | '));
